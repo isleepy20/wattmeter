@@ -56,6 +56,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
 
@@ -120,10 +121,13 @@ class MainActivity : ComponentActivity() {
 }
 
 class WattMeterService : Service() {
-    private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val stabilizer = MedianCurrentStabilizer(windowSize = 5)
+    @Volatile
     private var latestIntent: Intent? = null
     private lateinit var boltIcon: Icon
+    private var lastTitle: String? = null
+    private var lastBody: String? = null
 
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -157,9 +161,14 @@ class WattMeterService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         serviceScope.launch {
             while (isActive) {
+                delay(2000L)
                 val data = readBatteryTelemetry(this@WattMeterService, latestIntent, stabilizer)
-                nm.notify(NOTIF_ID, buildNotification(data))
-                delay(1000L)
+                val (title, body) = formatNotificationText(data)
+                if (title != lastTitle || body != lastBody) {
+                    lastTitle = title
+                    lastBody = body
+                    nm.notify(NOTIF_ID, buildNotification(data, title, body))
+                }
             }
         }
     }
@@ -214,7 +223,7 @@ class WattMeterService : Service() {
         nm.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(data: PowerTelemetry): Notification {
+    private fun formatNotificationText(data: PowerTelemetry): Pair<String, String> {
         val absW = abs(data.watts)
         val dir = if (data.isCharging) "IN" else "OUT"
         val title = String.format(
@@ -231,6 +240,19 @@ class WattMeterService : Service() {
             data.voltageVolts,
             data.currentMa
         )
+        return title to body
+    }
+
+    private fun buildNotification(
+        data: PowerTelemetry,
+        titleOverride: String? = null,
+        bodyOverride: String? = null
+    ): Notification {
+        val (defaultTitle, defaultBody) = formatNotificationText(data)
+        val title = titleOverride ?: defaultTitle
+        val body = bodyOverride ?: defaultBody
+        lastTitle = title
+        lastBody = body
 
         val openAppIntent = PendingIntent.getActivity(
             this,
@@ -272,7 +294,6 @@ fun WattMeterScreen() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 if (intent != null) {
                     latestIntent = intent
-                    telemetry = readBatteryTelemetry(context, intent, stabilizer)
                 }
             }
         }
@@ -282,10 +303,14 @@ fun WattMeterScreen() {
         }
     }
 
+    // Background-thread 1 Hz polling so the Main UI thread stays 100% smooth
     LaunchedEffect(Unit) {
         while (true) {
-            telemetry = readBatteryTelemetry(context, latestIntent, stabilizer)
-            delay(250L)
+            val next = withContext(Dispatchers.IO) {
+                readBatteryTelemetry(context, latestIntent, stabilizer)
+            }
+            telemetry = next
+            delay(1000L)
         }
     }
 
@@ -294,7 +319,7 @@ fun WattMeterScreen() {
 
     val animatedSweep by animateFloatAsState(
         targetValue = ((absWatts.toFloat() / maxScaleWatts).coerceIn(0f, 1f)) * 260f,
-        animationSpec = tween(durationMillis = 250, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
         label = "sweep"
     )
 
