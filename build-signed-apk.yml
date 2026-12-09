@@ -1,0 +1,95 @@
+name: Build Signed APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Build unsigned release APK
+        run: gradle :app:assembleRelease --no-daemon
+
+      - name: Generate signing keystore
+        run: |
+          STOREPASS="$(openssl rand -hex 16)"
+          echo "STOREPASS=$STOREPASS" >> "$GITHUB_ENV"
+          keytool -genkeypair -v \
+            -keystore release-key.jks \
+            -alias wattmeter \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$STOREPASS" -keypass "$STOREPASS" \
+            -dname "CN=WattMeter, OU=Casey, O=Casey, L=NA, S=NA, C=US"
+
+      - name: Locate build-tools
+        run: |
+          BUILD_TOOLS_VERSION="$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n1)"
+          echo "BUILD_TOOLS_VERSION=$BUILD_TOOLS_VERSION" >> "$GITHUB_ENV"
+          echo "Using build-tools $BUILD_TOOLS_VERSION"
+
+      - name: Zipalign
+        run: |
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/zipalign" -v -p 4 \
+            app/build/outputs/apk/release/app-release-unsigned.apk \
+            app-release-aligned.apk
+
+      - name: Sign APK (v1 + v2 + v3 + v4)
+        run: |
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner" sign \
+            --ks release-key.jks \
+            --ks-pass "pass:$STOREPASS" \
+            --ks-key-alias wattmeter \
+            --key-pass "pass:$STOREPASS" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --v4-signing-enabled true \
+            --out WattMeter-signed.apk \
+            app-release-aligned.apk
+
+      - name: Verify signatures
+        run: |
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner" verify -v --print-certs WattMeter-signed.apk
+
+      - name: Write keystore info
+        run: |
+          cat > KEYSTORE-INFO.txt << EOF
+          Keystore file: release-key.jks
+          Key alias: wattmeter
+          Store password: ${STOREPASS}
+          Key password: ${STOREPASS}
+
+          Keep this file and the .jks somewhere safe. You need this EXACT
+          keystore (and these passwords) to sign any future update to this
+          app — Android will refuse to install an update signed with a
+          different key over the existing app.
+          EOF
+
+      - name: Upload signed APK + keystore
+        uses: actions/upload-artifact@v4
+        with:
+          name: WattMeter-signed-apk
+          path: |
+            WattMeter-signed.apk
+            WattMeter-signed.apk.idsig
+            release-key.jks
+            KEYSTORE-INFO.txt
