@@ -66,18 +66,18 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun WattMeterScreen() {
     val context = LocalContext.current
+    val stabilizer = remember { MedianCurrentStabilizer(windowSize = 5) }
     var latestIntent by remember {
         mutableStateOf(context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)))
     }
-    var telemetry by remember { mutableStateOf(readBatteryTelemetry(context, latestIntent)) }
+    var telemetry by remember { mutableStateOf(readBatteryTelemetry(context, latestIntent, stabilizer)) }
 
-    // Listen immediately to OS battery broadcasts (voltage, source, percentage)
     DisposableEffect(context) {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 if (intent != null) {
                     latestIntent = intent
-                    telemetry = readBatteryTelemetry(context, intent)
+                    telemetry = readBatteryTelemetry(context, intent, stabilizer)
                 }
             }
         }
@@ -87,11 +87,11 @@ fun WattMeterScreen() {
         }
     }
 
-    // 5 Hz (200ms) direct hardware polling of live current
+    // 4 Hz (250ms) sampling with 5-sample median stabilization
     LaunchedEffect(Unit) {
         while (true) {
-            telemetry = readBatteryTelemetry(context, latestIntent)
-            delay(200L)
+            telemetry = readBatteryTelemetry(context, latestIntent, stabilizer)
+            delay(250L)
         }
     }
 
@@ -100,7 +100,7 @@ fun WattMeterScreen() {
 
     val animatedSweep by animateFloatAsState(
         targetValue = ((absWatts.toFloat() / maxScaleWatts).coerceIn(0f, 1f)) * 260f,
-        animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 250, easing = FastOutSlowInEasing),
         label = "sweep"
     )
 
@@ -112,7 +112,7 @@ fun WattMeterScreen() {
             telemetry.isCharging -> Color(0xFF00E5A3)
             else -> Color(0xFFFF8A3D)
         },
-        animationSpec = tween(250),
+        animationSpec = tween(300),
         label = "accent"
     )
 
@@ -251,7 +251,27 @@ private fun MetricItem(label: String, value: String) {
     }
 }
 
-fun readBatteryTelemetry(context: Context, cachedIntent: Intent?): PowerTelemetry {
+class MedianCurrentStabilizer(private val windowSize: Int) {
+    private val samples = ArrayDeque<Double>()
+    private var lastCharging: Boolean? = null
+
+    fun update(rawSignedMa: Double, isCharging: Boolean): Double {
+        if (lastCharging != isCharging) {
+            samples.clear()
+            lastCharging = isCharging
+        }
+        if (samples.size >= windowSize) samples.removeFirst()
+        samples.addLast(rawSignedMa)
+        val sorted = samples.sorted()
+        return sorted[sorted.size / 2]
+    }
+}
+
+fun readBatteryTelemetry(
+    context: Context,
+    cachedIntent: Intent?,
+    stabilizer: MedianCurrentStabilizer
+): PowerTelemetry {
     val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
     val intent = cachedIntent ?: context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
 
@@ -285,12 +305,13 @@ fun readBatteryTelemetry(context: Context, cachedIntent: Intent?): PowerTelemetr
     val rawCurrent = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
     val magMa = if (abs(rawCurrent) > 10_000) abs(rawCurrent) / 1000.0 else abs(rawCurrent).toDouble()
     val signedMa = if (isCharging) magMa else -magMa
-    val watts = voltageV * (signedMa / 1000.0)
+    val steadyMa = stabilizer.update(signedMa, isCharging)
+    val watts = voltageV * (steadyMa / 1000.0)
 
     return PowerTelemetry(
         percentage = pct,
         voltageVolts = voltageV,
-        currentMa = signedMa,
+        currentMa = steadyMa,
         watts = watts,
         maxChargerWatts = maxChargerWatts,
         isCharging = isCharging,
