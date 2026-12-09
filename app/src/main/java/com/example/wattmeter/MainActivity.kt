@@ -163,10 +163,12 @@ class WattMeterService : Service() {
         val channel = NotificationChannel(
             CHANNEL_ID,
             "Live WattMeter",
-            NotificationManager.IMPORTANCE_LOW
+            NotificationManager.IMPORTANCE_DEFAULT
         ).apply {
             description = "Displays live charging wattage on the lock screen and notification shade"
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            setSound(null, null)
+            enableVibration(false)
             setShowBadge(false)
         }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -210,7 +212,7 @@ class WattMeterService : Service() {
     }
 
     companion object {
-        private const val CHANNEL_ID = "wattmeter_live"
+        private const val CHANNEL_ID = "wattmeter_live_v2"
         private const val NOTIF_ID = 1001
     }
 }
