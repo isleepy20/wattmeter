@@ -61,24 +61,44 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * Raw BATTERY_PROPERTY_CURRENT_NOW readings are noisy on most phones — they can
+ * swing by hundreds of mA between samples even while the charger's actual output
+ * barely changes. An exponential moving average (EMA) smooths that out: each new
+ * sample only nudges the displayed value a bit, so the number settles instead of
+ * bouncing, while still tracking real changes (plugging/unplugging, fast-charge
+ * ramping) within a second or two.
+ */
+private const val SMOOTHING_ALPHA = 0.18f
+private const val SAMPLE_INTERVAL_MS = 400L
+
 @Composable
 fun WattMeterScreen() {
     val context = LocalContext.current
-    var telemetry by remember { mutableStateOf(readBatteryTelemetry(context)) }
+
+    val initial = remember { readBatteryTelemetry(context) }
+    var rawTelemetry by remember { mutableStateOf(initial) }
+    var smoothedWatts by remember { mutableFloatStateOf(initial.watts) }
+    var smoothedCurrentMa by remember { mutableFloatStateOf(initial.currentMa) }
+    var smoothedVoltage by remember { mutableFloatStateOf(initial.voltageVolts) }
 
     LaunchedEffect(Unit) {
         while (true) {
-            telemetry = readBatteryTelemetry(context)
-            delay(750L)
+            val fresh = readBatteryTelemetry(context)
+            rawTelemetry = fresh
+            smoothedWatts += SMOOTHING_ALPHA * (fresh.watts - smoothedWatts)
+            smoothedCurrentMa += SMOOTHING_ALPHA * (fresh.currentMa - smoothedCurrentMa)
+            smoothedVoltage += SMOOTHING_ALPHA * (fresh.voltageVolts - smoothedVoltage)
+            delay(SAMPLE_INTERVAL_MS)
         }
     }
 
-    val absWatts = abs(telemetry.watts)
+    val absWatts = abs(smoothedWatts)
     val maxScaleWatts = 30f
 
     val animatedWatts by animateFloatAsState(
         targetValue = absWatts,
-        animationSpec = tween(durationMillis = 500, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 400, easing = FastOutSlowInEasing),
         label = "watts"
     )
 
@@ -88,7 +108,7 @@ fun WattMeterScreen() {
     val accentColor by animateColorAsState(
         targetValue = when {
             isZero -> Color(0xFF262A34)
-            telemetry.isCharging -> Color(0xFF00E5A3)
+            rawTelemetry.isCharging -> Color(0xFF00E5A3)
             else -> Color(0xFFFF8A3D)
         },
         animationSpec = tween(400),
@@ -112,7 +132,7 @@ fun WattMeterScreen() {
             Text(
                 text = when {
                     isZero -> "IDLE • 0.0 W"
-                    telemetry.isCharging -> "CHARGING • ${telemetry.sourceLabel}"
+                    rawTelemetry.isCharging -> "CHARGING • ${rawTelemetry.sourceLabel}"
                     else -> "DISCHARGING • BATTERY"
                 },
                 color = if (isZero) Color(0xFF5A6070) else accentColor,
@@ -174,7 +194,7 @@ fun WattMeterScreen() {
                     letterSpacing = (-1.5).sp
                 )
                 Text(
-                    text = if (isZero) "0 WATTS" else if (telemetry.isCharging) "WATTS IN" else "WATTS OUT",
+                    text = if (isZero) "0 WATTS" else if (rawTelemetry.isCharging) "WATTS IN" else "WATTS OUT",
                     color = if (isZero) Color(0xFF3E4452) else Color(0xFF8A91A2),
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
@@ -192,15 +212,15 @@ fun WattMeterScreen() {
         ) {
             MetricItem(
                 label = "BATTERY",
-                value = "${telemetry.percentage.toInt()}%"
+                value = "${rawTelemetry.percentage.toInt()}%"
             )
             MetricItem(
                 label = "VOLTAGE",
-                value = String.format(Locale.US, "%.2f V", telemetry.voltageVolts)
+                value = String.format(Locale.US, "%.2f V", smoothedVoltage)
             )
             MetricItem(
                 label = "CURRENT",
-                value = "${telemetry.currentMa.toInt()} mA"
+                value = "${smoothedCurrentMa.toInt()} mA"
             )
         }
     }
@@ -262,4 +282,4 @@ fun readBatteryTelemetry(context: Context): PowerTelemetry {
         isCharging = isCharging,
         sourceLabel = sourceLabel
     )
-} 
+}
