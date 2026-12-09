@@ -12,6 +12,11 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.drawable.Icon
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
@@ -106,8 +111,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startMonitorService() {
-        val intent = Intent(this, WattMeterService::class.java)
-        startForegroundService(intent)
+        try {
+            val intent = Intent(this, WattMeterService::class.java)
+            startForegroundService(intent)
+        } catch (_: Exception) {
+        }
     }
 }
 
@@ -115,6 +123,7 @@ class WattMeterService : Service() {
     private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private val stabilizer = MedianCurrentStabilizer(windowSize = 5)
     private var latestIntent: Intent? = null
+    private lateinit var boltIcon: Icon
 
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -124,19 +133,25 @@ class WattMeterService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        boltIcon = createBoltIcon()
         createNotificationChannel()
         latestIntent = registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
 
         val initial = readBatteryTelemetry(this, latestIntent, stabilizer)
         val notification = buildNotification(initial)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIF_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-        } else {
-            startForeground(NOTIF_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIF_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+        } catch (_: Exception) {
+            stopSelf()
+            return
         }
 
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -153,11 +168,35 @@ class WattMeterService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
-        unregisterReceiver(batteryReceiver)
+        try {
+            unregisterReceiver(batteryReceiver)
+        } catch (_: Exception) {
+        }
         serviceScope.cancel()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun createBoltIcon(): Icon {
+        val size = 72
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = AndroidCanvas(bmp)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.WHITE
+            style = Paint.Style.FILL
+        }
+        val path = Path().apply {
+            moveTo(41f, 6f)
+            lineTo(16f, 40f)
+            lineTo(34f, 40f)
+            lineTo(29f, 66f)
+            lineTo(56f, 30f)
+            lineTo(38f, 30f)
+            close()
+        }
+        canvas.drawPath(path, paint)
+        return Icon.createWithBitmap(bmp)
+    }
 
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
@@ -201,18 +240,20 @@ class WattMeterService : Service() {
         )
 
         return Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_lock_idle_charging)
+            .setSmallIcon(boltIcon)
             .setContentTitle(title)
             .setContentText(body)
+            .setCategory(Notification.CATEGORY_STATUS)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setShowWhen(false)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setContentIntent(openAppIntent)
             .build()
     }
 
     companion object {
-        private const val CHANNEL_ID = "wattmeter_live_v2"
+        private const val CHANNEL_ID = "wattmeter_live_v3"
         private const val NOTIF_ID = 1001
     }
 }
