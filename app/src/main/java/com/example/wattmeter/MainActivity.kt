@@ -1,14 +1,25 @@
 package com.example.wattmeter
 
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Bundle
+import android.os.IBinder
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -32,7 +43,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
 
@@ -47,9 +65,18 @@ data class PowerTelemetry(
 )
 
 class MainActivity : ComponentActivity() {
+
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) startMonitorService()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        ensureNotificationAndService()
+
         setContent {
             MaterialTheme {
                 Surface(
@@ -60,6 +87,131 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private fun ensureNotificationAndService() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                startMonitorService()
+            } else {
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        } else {
+            startMonitorService()
+        }
+    }
+
+    private fun startMonitorService() {
+        val intent = Intent(this, WattMeterService::class.java)
+        startForegroundService(intent)
+    }
+}
+
+class WattMeterService : Service() {
+    private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    private val stabilizer = MedianCurrentStabilizer(windowSize = 5)
+    private var latestIntent: Intent? = null
+
+    private val batteryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent != null) latestIntent = intent
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        latestIntent = registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+
+        val initial = readBatteryTelemetry(this, latestIntent, stabilizer)
+        val notification = buildNotification(initial)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIF_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
+
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        serviceScope.launch {
+            while (isActive) {
+                val data = readBatteryTelemetry(this@WattMeterService, latestIntent, stabilizer)
+                nm.notify(NOTIF_ID, buildNotification(data))
+                delay(1000L)
+            }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+    override fun onDestroy() {
+        super.onDestroy()
+        unregisterReceiver(batteryReceiver)
+        serviceScope.cancel()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun createNotificationChannel() {
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "Live WattMeter",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Displays live charging wattage on the lock screen and notification shade"
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            setShowBadge(false)
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(channel)
+    }
+
+    private fun buildNotification(data: PowerTelemetry): Notification {
+        val absW = abs(data.watts)
+        val dir = if (data.isCharging) "IN" else "OUT"
+        val title = String.format(
+            Locale.US,
+            "%.2f W %s • %s",
+            absW,
+            dir,
+            if (data.isCharging) "CHARGING (${data.sourceLabel})" else "DISCHARGING"
+        )
+        val body = String.format(
+            Locale.US,
+            "%d%% • %.3f V • %.1f mA",
+            data.percentage.toInt(),
+            data.voltageVolts,
+            data.currentMa
+        )
+
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_lock_idle_charging)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setContentIntent(openAppIntent)
+            .build()
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "wattmeter_live"
+        private const val NOTIF_ID = 1001
     }
 }
 
@@ -87,7 +239,6 @@ fun WattMeterScreen() {
         }
     }
 
-    // 4 Hz (250ms) sampling with 5-sample median stabilization
     LaunchedEffect(Unit) {
         while (true) {
             telemetry = readBatteryTelemetry(context, latestIntent, stabilizer)
