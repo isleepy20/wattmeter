@@ -1,5 +1,6 @@
 package com.example.wattmeter
 
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -36,11 +37,11 @@ import java.util.Locale
 import kotlin.math.abs
 
 data class PowerTelemetry(
-    val percentage: Float = 0f,
-    val voltageVolts: Float = 0f,
-    val currentMa: Float = 0f,
-    val watts: Float = 0f,
-    val maxChargerWatts: Float? = null,
+    val percentage: Double = 0.0,
+    val voltageVolts: Double = 0.0,
+    val currentMa: Double = 0.0,
+    val watts: Double = 0.0,
+    val maxChargerWatts: Double? = null,
     val isCharging: Boolean = false,
     val sourceLabel: String = "BATTERY"
 )
@@ -65,26 +66,45 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun WattMeterScreen() {
     val context = LocalContext.current
-    var telemetry by remember { mutableStateOf(readBatteryTelemetry(context)) }
+    var latestIntent by remember {
+        mutableStateOf(context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)))
+    }
+    var telemetry by remember { mutableStateOf(readBatteryTelemetry(context, latestIntent)) }
 
-    // 4 Hz (250ms) direct hardware polling with zero smoothing lag
+    // Listen immediately to OS battery broadcasts (voltage, source, percentage)
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent != null) {
+                    latestIntent = intent
+                    telemetry = readBatteryTelemetry(context, intent)
+                }
+            }
+        }
+        context.registerReceiver(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        onDispose {
+            context.unregisterReceiver(receiver)
+        }
+    }
+
+    // 5 Hz (200ms) direct hardware polling of live current
     LaunchedEffect(Unit) {
         while (true) {
-            telemetry = readBatteryTelemetry(context)
-            delay(250L)
+            telemetry = readBatteryTelemetry(context, latestIntent)
+            delay(200L)
         }
     }
 
     val absWatts = abs(telemetry.watts)
-    val maxScaleWatts = (telemetry.maxChargerWatts ?: 30f).coerceAtLeast(15f)
+    val maxScaleWatts = (telemetry.maxChargerWatts ?: 30.0).coerceAtLeast(15.0).toFloat()
 
     val animatedSweep by animateFloatAsState(
-        targetValue = ((absWatts / maxScaleWatts).coerceIn(0f, 1f)) * 260f,
-        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+        targetValue = ((absWatts.toFloat() / maxScaleWatts).coerceIn(0f, 1f)) * 260f,
+        animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
         label = "sweep"
     )
 
-    val isZero = absWatts < 0.05f
+    val isZero = absWatts < 0.01
 
     val accentColor by animateColorAsState(
         targetValue = when {
@@ -201,11 +221,11 @@ fun WattMeterScreen() {
             )
             MetricItem(
                 label = "VOLTAGE",
-                value = String.format(Locale.US, "%.2f V", telemetry.voltageVolts)
+                value = String.format(Locale.US, "%.3f V", telemetry.voltageVolts)
             )
             MetricItem(
                 label = "CURRENT",
-                value = "${telemetry.currentMa.toInt()} mA"
+                value = String.format(Locale.US, "%.1f mA", telemetry.currentMa)
             )
         }
     }
@@ -225,22 +245,22 @@ private fun MetricItem(label: String, value: String) {
         Text(
             text = value,
             color = Color(0xFFECEFF4),
-            fontSize = 17.sp,
+            fontSize = 16.sp,
             fontWeight = FontWeight.SemiBold
         )
     }
 }
 
-fun readBatteryTelemetry(context: Context): PowerTelemetry {
+fun readBatteryTelemetry(context: Context, cachedIntent: Intent?): PowerTelemetry {
     val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-    val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    val intent = cachedIntent ?: context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
 
     val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
     val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-    val pct = if (level >= 0 && scale > 0) (level * 100f) / scale else 0f
+    val pct = if (level >= 0 && scale > 0) (level * 100.0) / scale else 0.0
 
     val voltageMv = intent?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0) ?: 0
-    val voltageV = voltageMv / 1000f
+    val voltageV = voltageMv / 1000.0
 
     val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
     val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
@@ -257,15 +277,15 @@ fun readBatteryTelemetry(context: Context): PowerTelemetry {
     val maxUa = intent?.getIntExtra("max_charging_current", -1) ?: -1
     val maxUv = intent?.getIntExtra("max_charging_voltage", -1) ?: -1
     val maxChargerWatts = if (isCharging && maxUa > 0 && maxUv > 0) {
-        (maxUv / 1_000_000f) * (maxUa / 1_000_000f)
+        (maxUv / 1_000_000.0) * (maxUa / 1_000_000.0)
     } else {
         null
     }
 
     val rawCurrent = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
-    val magMa = if (abs(rawCurrent) > 10_000) abs(rawCurrent) / 1000f else abs(rawCurrent).toFloat()
+    val magMa = if (abs(rawCurrent) > 10_000) abs(rawCurrent) / 1000.0 else abs(rawCurrent).toDouble()
     val signedMa = if (isCharging) magMa else -magMa
-    val watts = voltageV * (signedMa / 1000f)
+    val watts = voltageV * (signedMa / 1000.0)
 
     return PowerTelemetry(
         percentage = pct,
