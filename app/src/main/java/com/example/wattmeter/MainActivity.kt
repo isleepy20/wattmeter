@@ -65,13 +65,14 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun WattMeterScreen() {
     val context = LocalContext.current
-    val currentSamples = remember { ArrayDeque<Float>() }
-    var telemetry by remember { mutableStateOf(readBatteryTelemetry(context, currentSamples)) }
+    val filterState = remember { AdaptiveCurrentFilter() }
+    var telemetry by remember { mutableStateOf(readBatteryTelemetry(context, filterState)) }
 
+    // 4 Hz (250ms) real-time hardware polling
     LaunchedEffect(Unit) {
         while (true) {
-            telemetry = readBatteryTelemetry(context, currentSamples)
-            delay(500L)
+            telemetry = readBatteryTelemetry(context, filterState)
+            delay(250L)
         }
     }
 
@@ -80,7 +81,7 @@ fun WattMeterScreen() {
 
     val animatedWatts by animateFloatAsState(
         targetValue = absWatts,
-        animationSpec = tween(durationMillis = 450, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
         label = "watts"
     )
 
@@ -93,7 +94,7 @@ fun WattMeterScreen() {
             telemetry.isCharging -> Color(0xFF00E5A3)
             else -> Color(0xFFFF8A3D)
         },
-        animationSpec = tween(400),
+        animationSpec = tween(300),
         label = "accent"
     )
 
@@ -232,9 +233,29 @@ private fun MetricItem(label: String, value: String) {
     }
 }
 
+class AdaptiveCurrentFilter {
+    private var smoothedMa: Float? = null
+    private var lastCharging: Boolean? = null
+
+    fun update(rawSignedMa: Float, isCharging: Boolean): Float {
+        val prev = smoothedMa
+        if (prev == null || lastCharging != isCharging) {
+            smoothedMa = rawSignedMa
+            lastCharging = isCharging
+            return rawSignedMa
+        }
+        val delta = abs(rawSignedMa - prev)
+        // Fast snap on real load/charger shifts (>200 mA), smooth EMA on minor jitter
+        val alpha = if (delta > 200f) 0.75f else 0.30f
+        val next = prev + alpha * (rawSignedMa - prev)
+        smoothedMa = next
+        return next
+    }
+}
+
 fun readBatteryTelemetry(
     context: Context,
-    samples: ArrayDeque<Float>
+    filter: AdaptiveCurrentFilter
 ): PowerTelemetry {
     val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
     val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -258,7 +279,6 @@ fun readBatteryTelemetry(
         else -> "BATTERY"
     }
 
-    // Negotiated charger max (microvolts & microamps) when reported by the OS
     val maxUa = intent?.getIntExtra("max_charging_current", -1) ?: -1
     val maxUv = intent?.getIntExtra("max_charging_voltage", -1) ?: -1
     val maxChargerWatts = if (isCharging && maxUa > 0 && maxUv > 0) {
@@ -270,16 +290,13 @@ fun readBatteryTelemetry(
     val rawCurrent = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
     val magMa = if (abs(rawCurrent) > 10_000) abs(rawCurrent) / 1000f else abs(rawCurrent).toFloat()
     val signedMa = if (isCharging) magMa else -magMa
-
-    if (samples.size >= 6) samples.removeFirst()
-    samples.addLast(signedMa)
-    val avgMa = samples.average().toFloat()
-    val watts = voltageV * (avgMa / 1000f)
+    val filteredMa = filter.update(signedMa, isCharging)
+    val watts = voltageV * (filteredMa / 1000f)
 
     return PowerTelemetry(
         percentage = pct,
         voltageVolts = voltageV,
-        currentMa = avgMa,
+        currentMa = filteredMa,
         watts = watts,
         maxChargerWatts = maxChargerWatts,
         isCharging = isCharging,
