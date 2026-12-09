@@ -92,4 +92,4 @@ jobs:
             WattMeter-signed.apk
             WattMeter-signed.apk.idsig
             release-key.jks
-            KEYSTORE-INFO.txt 
+            KEYSTORE-INFO.txt
