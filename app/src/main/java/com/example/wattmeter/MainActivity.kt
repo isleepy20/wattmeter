@@ -40,6 +40,7 @@ data class PowerTelemetry(
     val voltageVolts: Float = 0f,
     val currentMa: Float = 0f,
     val watts: Float = 0f,
+    val maxChargerWatts: Float? = null,
     val isCharging: Boolean = false,
     val sourceLabel: String = "BATTERY"
 )
@@ -61,44 +62,25 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-/**
- * Raw BATTERY_PROPERTY_CURRENT_NOW readings are noisy on most phones — they can
- * swing by hundreds of mA between samples even while the charger's actual output
- * barely changes. An exponential moving average (EMA) smooths that out: each new
- * sample only nudges the displayed value a bit, so the number settles instead of
- * bouncing, while still tracking real changes (plugging/unplugging, fast-charge
- * ramping) within a second or two.
- */
-private const val SMOOTHING_ALPHA = 0.18f
-private const val SAMPLE_INTERVAL_MS = 400L
-
 @Composable
 fun WattMeterScreen() {
     val context = LocalContext.current
-
-    val initial = remember { readBatteryTelemetry(context) }
-    var rawTelemetry by remember { mutableStateOf(initial) }
-    var smoothedWatts by remember { mutableFloatStateOf(initial.watts) }
-    var smoothedCurrentMa by remember { mutableFloatStateOf(initial.currentMa) }
-    var smoothedVoltage by remember { mutableFloatStateOf(initial.voltageVolts) }
+    val currentSamples = remember { ArrayDeque<Float>() }
+    var telemetry by remember { mutableStateOf(readBatteryTelemetry(context, currentSamples)) }
 
     LaunchedEffect(Unit) {
         while (true) {
-            val fresh = readBatteryTelemetry(context)
-            rawTelemetry = fresh
-            smoothedWatts += SMOOTHING_ALPHA * (fresh.watts - smoothedWatts)
-            smoothedCurrentMa += SMOOTHING_ALPHA * (fresh.currentMa - smoothedCurrentMa)
-            smoothedVoltage += SMOOTHING_ALPHA * (fresh.voltageVolts - smoothedVoltage)
-            delay(SAMPLE_INTERVAL_MS)
+            telemetry = readBatteryTelemetry(context, currentSamples)
+            delay(500L)
         }
     }
 
-    val absWatts = abs(smoothedWatts)
-    val maxScaleWatts = 30f
+    val absWatts = abs(telemetry.watts)
+    val maxScaleWatts = (telemetry.maxChargerWatts ?: 30f).coerceAtLeast(15f)
 
     val animatedWatts by animateFloatAsState(
         targetValue = absWatts,
-        animationSpec = tween(durationMillis = 400, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 450, easing = FastOutSlowInEasing),
         label = "watts"
     )
 
@@ -108,7 +90,7 @@ fun WattMeterScreen() {
     val accentColor by animateColorAsState(
         targetValue = when {
             isZero -> Color(0xFF262A34)
-            rawTelemetry.isCharging -> Color(0xFF00E5A3)
+            telemetry.isCharging -> Color(0xFF00E5A3)
             else -> Color(0xFFFF8A3D)
         },
         animationSpec = tween(400),
@@ -124,6 +106,10 @@ fun WattMeterScreen() {
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween
     ) {
+        val maxTag = telemetry.maxChargerWatts?.let {
+            String.format(Locale.US, " • %.0fW MAX", it)
+        } ?: ""
+
         Box(
             modifier = Modifier
                 .background(Color(0xFF111319), RoundedCornerShape(50))
@@ -131,8 +117,8 @@ fun WattMeterScreen() {
         ) {
             Text(
                 text = when {
-                    isZero -> "IDLE • 0.0 W"
-                    rawTelemetry.isCharging -> "CHARGING • ${rawTelemetry.sourceLabel}"
+                    isZero -> "IDLE • 0.00 W"
+                    telemetry.isCharging -> "CHARGING • ${telemetry.sourceLabel}$maxTag"
                     else -> "DISCHARGING • BATTERY"
                 },
                 color = if (isZero) Color(0xFF5A6070) else accentColor,
@@ -187,14 +173,14 @@ fun WattMeterScreen() {
 
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
-                    text = String.format(Locale.US, "%.1f", animatedWatts),
+                    text = String.format(Locale.US, "%.2f", animatedWatts),
                     color = if (isZero) Color(0xFF3E4452) else Color.White,
-                    fontSize = 58.sp,
+                    fontSize = 52.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = (-1.5).sp
                 )
                 Text(
-                    text = if (isZero) "0 WATTS" else if (rawTelemetry.isCharging) "WATTS IN" else "WATTS OUT",
+                    text = if (isZero) "0 WATTS" else if (telemetry.isCharging) "WATTS IN" else "WATTS OUT",
                     color = if (isZero) Color(0xFF3E4452) else Color(0xFF8A91A2),
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
@@ -212,15 +198,15 @@ fun WattMeterScreen() {
         ) {
             MetricItem(
                 label = "BATTERY",
-                value = "${rawTelemetry.percentage.toInt()}%"
+                value = "${telemetry.percentage.toInt()}%"
             )
             MetricItem(
                 label = "VOLTAGE",
-                value = String.format(Locale.US, "%.2f V", smoothedVoltage)
+                value = String.format(Locale.US, "%.2f V", telemetry.voltageVolts)
             )
             MetricItem(
                 label = "CURRENT",
-                value = "${smoothedCurrentMa.toInt()} mA"
+                value = "${telemetry.currentMa.toInt()} mA"
             )
         }
     }
@@ -246,7 +232,10 @@ private fun MetricItem(label: String, value: String) {
     }
 }
 
-fun readBatteryTelemetry(context: Context): PowerTelemetry {
+fun readBatteryTelemetry(
+    context: Context,
+    samples: ArrayDeque<Float>
+): PowerTelemetry {
     val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
     val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
 
@@ -269,16 +258,30 @@ fun readBatteryTelemetry(context: Context): PowerTelemetry {
         else -> "BATTERY"
     }
 
+    // Negotiated charger max (microvolts & microamps) when reported by the OS
+    val maxUa = intent?.getIntExtra("max_charging_current", -1) ?: -1
+    val maxUv = intent?.getIntExtra("max_charging_voltage", -1) ?: -1
+    val maxChargerWatts = if (isCharging && maxUa > 0 && maxUv > 0) {
+        (maxUv / 1_000_000f) * (maxUa / 1_000_000f)
+    } else {
+        null
+    }
+
     val rawCurrent = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
     val magMa = if (abs(rawCurrent) > 10_000) abs(rawCurrent) / 1000f else abs(rawCurrent).toFloat()
     val signedMa = if (isCharging) magMa else -magMa
-    val watts = voltageV * (signedMa / 1000f)
+
+    if (samples.size >= 6) samples.removeFirst()
+    samples.addLast(signedMa)
+    val avgMa = samples.average().toFloat()
+    val watts = voltageV * (avgMa / 1000f)
 
     return PowerTelemetry(
         percentage = pct,
         voltageVolts = voltageV,
-        currentMa = signedMa,
+        currentMa = avgMa,
         watts = watts,
+        maxChargerWatts = maxChargerWatts,
         isCharging = isCharging,
         sourceLabel = sourceLabel
     )
