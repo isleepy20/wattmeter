@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -87,11 +90,23 @@ jobs:
           different key over the existing app.
           EOF
 
-      - name: Upload signed APK + keystore
+      - name: Upload signed APK + keystore (build artifact)
         uses: actions/upload-artifact@v4
         with:
           name: WattMeter-signed-apk
           path: |
+            WattMeter-signed.apk
+            WattMeter-signed.apk.idsig
+            release-key.jks
+            KEYSTORE-INFO.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: WattMeter signed build #${{ github.run_number }}
+          body: Signed with v1+v2+v3+v4. See KEYSTORE-INFO.txt for the keystore password — keep it safe for future updates.
+          files: |
             WattMeter-signed.apk
             WattMeter-signed.apk.idsig
             release-key.jks
