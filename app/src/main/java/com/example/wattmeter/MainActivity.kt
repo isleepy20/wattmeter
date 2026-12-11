@@ -23,6 +23,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -134,7 +135,6 @@ class MainActivity : ComponentActivity() {
 class WattMeterService : Service() {
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val filter = TrimmedPowerFilter(windowSize = 5)
-    private lateinit var loadTracker: SystemLoadTracker
     @Volatile
     private var latestIntent: Intent? = null
     private lateinit var boltIcon: Icon
@@ -152,12 +152,11 @@ class WattMeterService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        loadTracker = SystemLoadTracker(this)
         boltIcon = createBoltIcon()
         createNotificationChannel()
         latestIntent = registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
 
-        val initial = readBatteryTelemetry(this, latestIntent, filter, loadTracker)
+        val initial = readBatteryTelemetry(this, latestIntent, filter)
         updatePeak(initial)
         previousWatts = initial.watts
         val notification = buildNotification(initial, deltaWatts = 0.0)
@@ -180,7 +179,7 @@ class WattMeterService : Service() {
         serviceScope.launch {
             while (isActive) {
                 delay(2000L)
-                val data = readBatteryTelemetry(this@WattMeterService, latestIntent, filter, loadTracker)
+                val data = readBatteryTelemetry(this@WattMeterService, latestIntent, filter)
                 updatePeak(data)
                 val delta = data.watts - (previousWatts ?: data.watts)
                 previousWatts = data.watts
@@ -349,12 +348,11 @@ fun WattMeterScreen() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val filter = remember { TrimmedPowerFilter(windowSize = 5) }
-    val loadTracker = remember { SystemLoadTracker(context) }
     var isForeground by remember { mutableStateOf(true) }
     var latestIntent by remember {
         mutableStateOf(context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)))
     }
-    var telemetry by remember { mutableStateOf(readBatteryTelemetry(context, latestIntent, filter, loadTracker)) }
+    var telemetry by remember { mutableStateOf(readBatteryTelemetry(context, latestIntent, filter)) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -387,7 +385,7 @@ fun WattMeterScreen() {
     LaunchedEffect(isForeground) {
         while (isForeground) {
             val next = withContext(Dispatchers.IO) {
-                readBatteryTelemetry(context, latestIntent, filter, loadTracker)
+                readBatteryTelemetry(context, latestIntent, filter)
             }
             telemetry = next
             delay(1000L)
@@ -565,29 +563,55 @@ private fun MetricItem(label: String, value: String) {
     }
 }
 
-class SystemLoadTracker(context: Context) {
-    private val prefs = context.getSharedPreferences("wattmeter_sys_load_v2", Context.MODE_PRIVATE)
-    private var onModemOnW: Double = prefs.getFloat("on_modem_on", 2.35f).toDouble()
-    private var onModemOffW: Double = prefs.getFloat("on_modem_off", 1.70f).toDouble()
-    private var offModemOnW: Double = prefs.getFloat("off_modem_on", 0.55f).toDouble()
-    private var offModemOffW: Double = prefs.getFloat("off_modem_off", 0.25f).toDouble()
+object SystemLoadTracker {
+    private var initialized = false
+    private var onModemOnW = 2.25
+    private var onModemOffW = 1.65
+    private var offModemOnW = 0.55
+    private var offModemOffW = 0.25
+    private var lastScreenState: Boolean? = null
+    private var screenFlipTimeMs = 0L
     private var sampleCounter = 0
 
     @Synchronized
-    fun recordDischarge(wattsOut: Double, isScreenOn: Boolean, isModemOn: Boolean) {
-        when {
-            isScreenOn && isModemOn && wattsOut in 0.4..12.0 ->
-                onModemOnW = onModemOnW * 0.85 + wattsOut * 0.15
-            isScreenOn && !isModemOn && wattsOut in 0.3..10.0 ->
-                onModemOffW = onModemOffW * 0.85 + wattsOut * 0.15
-            !isScreenOn && isModemOn && wattsOut in 0.05..4.0 ->
-                offModemOnW = offModemOnW * 0.85 + wattsOut * 0.15
-            !isScreenOn && !isModemOn && wattsOut in 0.03..3.0 ->
-                offModemOffW = offModemOffW * 0.85 + wattsOut * 0.15
+    private fun ensureInit(context: Context) {
+        if (initialized) return
+        val prefs = context.applicationContext.getSharedPreferences("wattmeter_sys_load_v3", Context.MODE_PRIVATE)
+        onModemOnW = prefs.getFloat("on_modem_on", 2.25f).toDouble()
+        onModemOffW = prefs.getFloat("on_modem_off", 1.65f).toDouble()
+        offModemOnW = prefs.getFloat("off_modem_on", 0.55f).toDouble()
+        offModemOffW = prefs.getFloat("off_modem_off", 0.25f).toDouble()
+        initialized = true
+    }
+
+    @Synchronized
+    fun recordDischarge(context: Context, wattsOut: Double, isScreenOn: Boolean, isModemOn: Boolean) {
+        ensureInit(context)
+        val now = SystemClock.elapsedRealtime()
+        if (lastScreenState != isScreenOn) {
+            lastScreenState = isScreenOn
+            screenFlipTimeMs = now
         }
+        // Ignore the first 4 seconds after screen wake/sleep so CPU spikes don't pollute baseline
+        if (now - screenFlipTimeMs < 4000L) return
+
+        val alpha = 0.04
+        when {
+            isScreenOn && isModemOn && wattsOut in 0.4..8.0 ->
+                onModemOnW = onModemOnW * (1.0 - alpha) + wattsOut * alpha
+            isScreenOn && !isModemOn && wattsOut in 0.3..7.0 ->
+                onModemOffW = onModemOffW * (1.0 - alpha) + wattsOut * alpha
+            !isScreenOn && isModemOn && wattsOut in 0.05..3.0 ->
+                offModemOnW = offModemOnW * (1.0 - alpha) + wattsOut * alpha
+            !isScreenOn && !isModemOn && wattsOut in 0.03..2.5 ->
+                offModemOffW = offModemOffW * (1.0 - alpha) + wattsOut * alpha
+        }
+
         sampleCounter++
-        if (sampleCounter % 10 == 0) {
-            prefs.edit()
+        if (sampleCounter % 15 == 0) {
+            context.applicationContext
+                .getSharedPreferences("wattmeter_sys_load_v3", Context.MODE_PRIVATE)
+                .edit()
                 .putFloat("on_modem_on", onModemOnW.toFloat())
                 .putFloat("on_modem_off", onModemOffW.toFloat())
                 .putFloat("off_modem_on", offModemOnW.toFloat())
@@ -597,11 +621,14 @@ class SystemLoadTracker(context: Context) {
     }
 
     @Synchronized
-    fun currentSystemDraw(isScreenOn: Boolean, isModemOn: Boolean): Double = when {
-        isScreenOn && isModemOn -> onModemOnW
-        isScreenOn && !isModemOn -> onModemOffW
-        !isScreenOn && isModemOn -> offModemOnW
-        else -> offModemOffW
+    fun currentSystemDraw(context: Context, isScreenOn: Boolean, isModemOn: Boolean): Double {
+        ensureInit(context)
+        return when {
+            isScreenOn && isModemOn -> onModemOnW
+            isScreenOn && !isModemOn -> onModemOffW
+            !isScreenOn && isModemOn -> offModemOnW
+            else -> offModemOffW
+        }
     }
 }
 
@@ -676,8 +703,7 @@ fun isCellularModemActive(context: Context): Boolean {
 fun readBatteryTelemetry(
     context: Context,
     cachedIntent: Intent?,
-    filter: TrimmedPowerFilter,
-    loadTracker: SystemLoadTracker
+    filter: TrimmedPowerFilter
 ): PowerTelemetry {
     val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
     val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -730,10 +756,15 @@ fun readBatteryTelemetry(
     val modemOn = isCellularModemActive(context)
 
     if (!isCharging) {
-        loadTracker.recordDischarge(abs(steadyWatts), isScreenOn, modemOn)
+        SystemLoadTracker.recordDischarge(context, abs(steadyWatts), isScreenOn, modemOn)
     }
 
-    val sysDrawW = if (isCharging) loadTracker.currentSystemDraw(isScreenOn, modemOn) else abs(steadyWatts)
+    val sysDrawW = if (isCharging) {
+        SystemLoadTracker.currentSystemDraw(context, isScreenOn, modemOn)
+    } else {
+        abs(steadyWatts)
+    }
+
     val estInputWatts = if (isCharging && abs(steadyWatts) > 0.05) {
         val efficiency = if (sourceLabel == "WIRELESS") 0.78 else 0.91
         val rawEst = (abs(steadyWatts) + sysDrawW) / efficiency
