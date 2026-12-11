@@ -72,6 +72,7 @@ data class PowerTelemetry(
     val watts: Double = 0.0,
     val tempFahrenheit: Double = 0.0,
     val maxChargerWatts: Double? = null,
+    val minutesUntilFull: Long? = null,
     val isCharging: Boolean = false,
     val sourceLabel: String = "BATTERY"
 )
@@ -128,7 +129,7 @@ class MainActivity : ComponentActivity() {
 
 class WattMeterService : Service() {
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private val stabilizer = MedianCurrentStabilizer(windowSize = 5)
+    private val filter = TrimmedPowerFilter(windowSize = 5)
     @Volatile
     private var latestIntent: Intent? = null
     private lateinit var boltIcon: Icon
@@ -150,7 +151,7 @@ class WattMeterService : Service() {
         createNotificationChannel()
         latestIntent = registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
 
-        val initial = readBatteryTelemetry(this, latestIntent, stabilizer)
+        val initial = readBatteryTelemetry(this, latestIntent, filter)
         updatePeak(initial)
         previousWatts = initial.watts
         val notification = buildNotification(initial, deltaWatts = 0.0)
@@ -173,7 +174,7 @@ class WattMeterService : Service() {
         serviceScope.launch {
             while (isActive) {
                 delay(2000L)
-                val data = readBatteryTelemetry(this@WattMeterService, latestIntent, stabilizer)
+                val data = readBatteryTelemetry(this@WattMeterService, latestIntent, filter)
                 updatePeak(data)
                 val delta = data.watts - (previousWatts ?: data.watts)
                 previousWatts = data.watts
@@ -267,6 +268,7 @@ class WattMeterService : Service() {
         } else {
             ""
         }
+        val etaTag = data.minutesUntilFull?.let { " • ~${it}m left" } ?: ""
         val title = String.format(
             Locale.US,
             "%.2f W %s%s • PEAK %.2f W",
@@ -277,13 +279,14 @@ class WattMeterService : Service() {
         )
         val body = String.format(
             Locale.US,
-            "%s • %d%% • %.3f V • %.1f mA • %.1f°F (%s)",
+            "%s • %d%% • %.3f V • %.1f mA • %.1f°F (%s)%s",
             if (data.isCharging) data.sourceLabel else "BATTERY",
             data.percentage.toInt(),
             data.voltageVolts,
             data.currentMa,
             data.tempFahrenheit,
-            getDeviceStateLabel()
+            getDeviceStateLabel(),
+            etaTag
         )
         return title to body
     }
@@ -331,12 +334,12 @@ class WattMeterService : Service() {
 fun WattMeterScreen() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val stabilizer = remember { MedianCurrentStabilizer(windowSize = 5) }
+    val filter = remember { TrimmedPowerFilter(windowSize = 5) }
     var isForeground by remember { mutableStateOf(true) }
     var latestIntent by remember {
         mutableStateOf(context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)))
     }
-    var telemetry by remember { mutableStateOf(readBatteryTelemetry(context, latestIntent, stabilizer)) }
+    var telemetry by remember { mutableStateOf(readBatteryTelemetry(context, latestIntent, filter)) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -369,7 +372,7 @@ fun WattMeterScreen() {
     LaunchedEffect(isForeground) {
         while (isForeground) {
             val next = withContext(Dispatchers.IO) {
-                readBatteryTelemetry(context, latestIntent, stabilizer)
+                readBatteryTelemetry(context, latestIntent, filter)
             }
             telemetry = next
             delay(1000L)
@@ -532,27 +535,61 @@ private fun MetricItem(label: String, value: String) {
     }
 }
 
-class MedianCurrentStabilizer(private val windowSize: Int) {
-    private val samples = ArrayDeque<Double>()
+class TrimmedPowerFilter(private val windowSize: Int) {
+    private val maSamples = ArrayDeque<Double>()
+    private val wattSamples = ArrayDeque<Double>()
+    private var emaMa: Double? = null
+    private var emaWatts: Double? = null
     private var lastCharging: Boolean? = null
 
     @Synchronized
-    fun update(rawSignedMa: Double, isCharging: Boolean): Double {
+    fun update(rawMa: Double, rawWatts: Double, isCharging: Boolean): Pair<Double, Double> {
         if (lastCharging != isCharging) {
-            samples.clear()
+            maSamples.clear()
+            wattSamples.clear()
+            emaMa = null
+            emaWatts = null
             lastCharging = isCharging
         }
-        if (samples.size >= windowSize) samples.removeFirst()
-        samples.addLast(rawSignedMa)
-        val sorted = samples.sorted()
-        return sorted[sorted.size / 2]
+        if (maSamples.size >= windowSize) maSamples.removeFirst()
+        if (wattSamples.size >= windowSize) wattSamples.removeFirst()
+        maSamples.addLast(rawMa)
+        wattSamples.addLast(rawWatts)
+
+        val trimmedMa = trimmedMean(maSamples)
+        val trimmedW = trimmedMean(wattSamples)
+
+        val prevMa = emaMa
+        val prevW = emaWatts
+        return if (prevMa == null || prevW == null) {
+            emaMa = trimmedMa
+            emaWatts = trimmedW
+            trimmedMa to trimmedW
+        } else {
+            val alpha = if (abs(trimmedMa - prevMa) > 250.0) 0.70 else 0.35
+            val nextMa = prevMa + alpha * (trimmedMa - prevMa)
+            val nextW = prevW + alpha * (trimmedW - prevW)
+            emaMa = nextMa
+            emaWatts = nextW
+            nextMa to nextW
+        }
+    }
+
+    private fun trimmedMean(values: ArrayDeque<Double>): Double {
+        val sorted = values.sorted()
+        return if (sorted.size >= 5) {
+            // Drop single min & max outlier, average middle 3
+            sorted.subList(1, sorted.size - 1).average()
+        } else {
+            sorted.average()
+        }
     }
 }
 
 fun readBatteryTelemetry(
     context: Context,
     cachedIntent: Intent?,
-    stabilizer: MedianCurrentStabilizer
+    filter: TrimmedPowerFilter
 ): PowerTelemetry {
     val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
     val intent = cachedIntent ?: context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -587,19 +624,28 @@ fun readBatteryTelemetry(
         null
     }
 
+    val minutesUntilFull = if (isCharging && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val ms = bm.computeChargeTimeRemaining()
+        if (ms > 0L) (ms / 60_000L).coerceAtLeast(1L) else null
+    } else {
+        null
+    }
+
     val rawCurrent = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
     val magMa = if (abs(rawCurrent) > 10_000) abs(rawCurrent) / 1000.0 else abs(rawCurrent).toDouble()
     val signedMa = if (isCharging) magMa else -magMa
-    val steadyMa = stabilizer.update(signedMa, isCharging)
-    val watts = voltageV * (steadyMa / 1000.0)
+    val instantWatts = voltageV * (signedMa / 1000.0)
+
+    val (steadyMa, steadyWatts) = filter.update(signedMa, instantWatts, isCharging)
 
     return PowerTelemetry(
         percentage = pct,
         voltageVolts = voltageV,
         currentMa = steadyMa,
-        watts = watts,
+        watts = steadyWatts,
         tempFahrenheit = tempF,
         maxChargerWatts = maxChargerWatts,
+        minutesUntilFull = minutesUntilFull,
         isCharging = isCharging,
         sourceLabel = sourceLabel
     )
