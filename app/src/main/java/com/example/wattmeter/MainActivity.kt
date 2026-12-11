@@ -103,11 +103,20 @@ object TelemetryRepository {
         _telemetry.value = data
     }
 
+    private fun normalizeToMilliamps(raw: Int): Double {
+        if (raw == Int.MIN_VALUE || raw == Int.MAX_VALUE) return 0.0
+        return if (abs(raw) >= 15_000) {
+            raw / 1000.0
+        } else {
+            raw.toDouble()
+        }
+    }
+
     suspend fun sampleBurst(context: Context, stickyIntent: Intent?): PowerTelemetry {
         val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
         val samples = DoubleArray(5)
         for (i in samples.indices) {
-            samples[i] = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) / 1000.0
+            samples[i] = normalizeToMilliamps(bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW))
             if (i < samples.lastIndex) delay(60L)
         }
         samples.sort()
@@ -119,7 +128,7 @@ object TelemetryRepository {
 
     fun sampleSync(context: Context, stickyIntent: Intent?): PowerTelemetry {
         val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-        val rawCurrentMa = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) / 1000.0
+        val rawCurrentMa = normalizeToMilliamps(bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW))
         val result = buildTelemetry(context, stickyIntent, bm, rawCurrentMa)
         publish(result)
         return result
@@ -164,11 +173,11 @@ object TelemetryRepository {
         } else null
 
         var effectiveRawMa = rawCurrentMa
-        if (isCharging && abs(effectiveRawMa) < 15.0) {
-            val avgMa = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE) / 1000.0
+        if (abs(effectiveRawMa) < 15.0) {
+            val avgMa = normalizeToMilliamps(bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE))
             if (abs(avgMa) >= 15.0) {
                 effectiveRawMa = avgMa
-            } else if (lastNonZeroChargeCurrentMa > 15.0 && (now - lastNonZeroChargeAtMs) < 3500L) {
+            } else if (isCharging && lastNonZeroChargeCurrentMa > 15.0 && (now - lastNonZeroChargeAtMs) < 3500L) {
                 effectiveRawMa = lastNonZeroChargeCurrentMa
             }
         }
@@ -216,10 +225,11 @@ object TelemetryRepository {
         }
 
         val etaMinutes = if (isCharging && currentMa > 50.0 && pct < 100.0) {
-            val chargeCounterUah = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
-            val remainingMah = if (chargeCounterUah > 0 && pct > 1.0) {
-                val estimatedFullMah = (chargeCounterUah / 1000.0) / (pct / 100.0)
-                (estimatedFullMah - (chargeCounterUah / 1000.0)).coerceAtLeast(0.0)
+            val rawCounter = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
+            val chargeCounterMah = if (rawCounter > 15_000) rawCounter / 1000.0 else rawCounter.toDouble()
+            val remainingMah = if (chargeCounterMah > 0 && pct > 1.0) {
+                val estimatedFullMah = chargeCounterMah / (pct / 100.0)
+                (estimatedFullMah - chargeCounterMah).coerceAtLeast(0.0)
             } else {
                 ((100.0 - pct) / 100.0) * 4500.0
             }
@@ -686,7 +696,6 @@ fun WattMeterScreen() {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Fallback polling only if the foreground service isn't updating (e.g. notification permission denied)
     LaunchedEffect(isVisible) {
         if (!isVisible) return@LaunchedEffect
         while (isActive) {
