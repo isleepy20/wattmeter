@@ -151,7 +151,8 @@ object TelemetryRepository {
         val voltageVolts = voltageMv / 1000.0
 
         val tempTenthsC = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
-        val tempFahrenheit = (tempTenthsC / 10.0) * 9.0 / 5.0 + 32.0
+        val tempC = tempTenthsC / 10.0
+        val tempFahrenheit = tempC * 9.0 / 5.0 + 32.0
 
         val plugged = intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
         val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
@@ -199,23 +200,27 @@ object TelemetryRepository {
         val absWatts = abs(watts)
 
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         val isScreenOn = pm.isInteractive
+        val isLocked = km.isKeyguardLocked
         val isModemActive = SystemLoadTracker.isModemEnabled(context)
 
         val sysWatts = SystemLoadTracker.updateAndEstimate(
             context = context,
             isCharging = isCharging,
             isScreenOn = isScreenOn,
+            isLocked = isLocked,
             isModemOn = isModemActive,
             batteryWattsAbs = absWatts
         )
 
         val estimatedCableWatts = if (isCharging && absWatts > 0.05) {
             val currentAmps = abs(currentMa) / 1000.0
-            val i2rLossWatts = currentAmps * currentAmps * 0.045
+            val rIntOhms = (0.045 - ((tempC - 25.0) * 0.0005)).coerceIn(0.032, 0.065)
+            val i2rLossWatts = currentAmps * currentAmps * rIntOhms
             val efficiency = when {
                 isWireless -> 0.76
-                absWatts >= 12.0 || (maxChargerWatts ?: 0.0) >= 18.0 -> 0.92
+                absWatts >= 12.0 || (maxChargerWatts ?: 0.0) >= 18.0 -> 0.935
                 plugged == BatteryManager.BATTERY_PLUGGED_AC -> 0.89
                 else -> 0.87
             }
@@ -387,6 +392,7 @@ object SystemLoadTracker {
         context: Context,
         isCharging: Boolean,
         isScreenOn: Boolean,
+        isLocked: Boolean,
         isModemOn: Boolean,
         batteryWattsAbs: Double
     ): Double {
@@ -403,10 +409,10 @@ object SystemLoadTracker {
         if (!isCharging && batteryWattsAbs in 0.15..12.0 && (now - lastStateFlipMs) >= 4000L && netMbps < 2.0) {
             val alpha = 0.05
             when {
-                isScreenOn && isModemOn -> baselineOn5g = baselineOn5g * (1.0 - alpha) + batteryWattsAbs * alpha
-                isScreenOn && !isModemOn -> baselineOnNo5g = baselineOnNo5g * (1.0 - alpha) + batteryWattsAbs * alpha
+                isScreenOn && !isLocked && isModemOn -> baselineOn5g = baselineOn5g * (1.0 - alpha) + batteryWattsAbs * alpha
+                isScreenOn && !isLocked && !isModemOn -> baselineOnNo5g = baselineOnNo5g * (1.0 - alpha) + batteryWattsAbs * alpha
                 !isScreenOn && isModemOn -> baselineOff5g = baselineOff5g * (1.0 - alpha) + batteryWattsAbs * alpha
-                else -> baselineOffNo5g = baselineOffNo5g * (1.0 - alpha) + batteryWattsAbs * alpha
+                !isScreenOn && !isModemOn -> baselineOffNo5g = baselineOffNo5g * (1.0 - alpha) + batteryWattsAbs * alpha
             }
             if (baselineOff5g < baselineOffNo5g + 0.15) {
                 baselineOff5g = baselineOffNo5g + 0.15
@@ -423,14 +429,15 @@ object SystemLoadTracker {
                 .apply()
         }
 
+        val offBase = if (isModemOn) baselineOff5g else baselineOffNo5g
+        val onBase = if (isModemOn) baselineOn5g else baselineOnNo5g
         val base = when {
-            isScreenOn && isModemOn -> baselineOn5g
-            isScreenOn && !isModemOn -> baselineOnNo5g
-            !isScreenOn && isModemOn -> baselineOff5g
-            else -> baselineOffNo5g
+            !isScreenOn -> offBase
+            isLocked -> offBase + (onBase - offBase) * 0.40
+            else -> onBase
         }
 
-        val brightnessAdd = if (isScreenOn) {
+        val brightnessAdd = if (isScreenOn && !isLocked) {
             val frac = readBrightnessFraction(context)
             ((frac - 0.35) * 1.65).coerceIn(-0.35, 1.45)
         } else {
