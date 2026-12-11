@@ -1,6 +1,7 @@
 package com.example.wattmeter
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -21,6 +22,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -45,10 +47,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -65,6 +70,7 @@ data class PowerTelemetry(
     val voltageVolts: Double = 0.0,
     val currentMa: Double = 0.0,
     val watts: Double = 0.0,
+    val tempFahrenheit: Double = 0.0,
     val maxChargerWatts: Double? = null,
     val isCharging: Boolean = false,
     val sourceLabel: String = "BATTERY"
@@ -128,6 +134,9 @@ class WattMeterService : Service() {
     private lateinit var boltIcon: Icon
     private var lastTitle: String? = null
     private var lastBody: String? = null
+    private var sessionPeakWatts: Double = 0.0
+    private var previousWatts: Double? = null
+    private var wasCharging: Boolean? = null
 
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -142,7 +151,9 @@ class WattMeterService : Service() {
         latestIntent = registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
 
         val initial = readBatteryTelemetry(this, latestIntent, stabilizer)
-        val notification = buildNotification(initial)
+        updatePeak(initial)
+        previousWatts = initial.watts
+        val notification = buildNotification(initial, deltaWatts = 0.0)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
@@ -163,11 +174,14 @@ class WattMeterService : Service() {
             while (isActive) {
                 delay(2000L)
                 val data = readBatteryTelemetry(this@WattMeterService, latestIntent, stabilizer)
-                val (title, body) = formatNotificationText(data)
+                updatePeak(data)
+                val delta = data.watts - (previousWatts ?: data.watts)
+                previousWatts = data.watts
+                val (title, body) = formatNotificationText(data, delta)
                 if (title != lastTitle || body != lastBody) {
                     lastTitle = title
                     lastBody = body
-                    nm.notify(NOTIF_ID, buildNotification(data, title, body))
+                    nm.notify(NOTIF_ID, buildNotification(data, delta, title, body))
                 }
             }
         }
@@ -185,6 +199,28 @@ class WattMeterService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun updatePeak(data: PowerTelemetry) {
+        if (wasCharging != data.isCharging) {
+            sessionPeakWatts = 0.0
+            previousWatts = data.watts
+            wasCharging = data.isCharging
+        }
+        val absW = abs(data.watts)
+        if (absW > sessionPeakWatts) {
+            sessionPeakWatts = absW
+        }
+    }
+
+    private fun getDeviceStateLabel(): String {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        return when {
+            !pm.isInteractive -> "SCREEN OFF"
+            km.isKeyguardLocked -> "LOCKED"
+            else -> "UNLOCKED"
+        }
+    }
 
     private fun createBoltIcon(): Icon {
         val size = 72
@@ -223,32 +259,42 @@ class WattMeterService : Service() {
         nm.createNotificationChannel(channel)
     }
 
-    private fun formatNotificationText(data: PowerTelemetry): Pair<String, String> {
+    private fun formatNotificationText(data: PowerTelemetry, deltaWatts: Double): Pair<String, String> {
         val absW = abs(data.watts)
         val dir = if (data.isCharging) "IN" else "OUT"
+        val deltaTag = if (abs(deltaWatts) >= 0.25) {
+            String.format(Locale.US, " (%+.2f W)", deltaWatts)
+        } else {
+            ""
+        }
         val title = String.format(
             Locale.US,
-            "%.2f W %s • %s",
+            "%.2f W %s%s • PEAK %.2f W",
             absW,
             dir,
-            if (data.isCharging) "CHARGING (${data.sourceLabel})" else "DISCHARGING"
+            deltaTag,
+            sessionPeakWatts
         )
         val body = String.format(
             Locale.US,
-            "%d%% • %.3f V • %.1f mA",
+            "%s • %d%% • %.3f V • %.1f mA • %.1f°F (%s)",
+            if (data.isCharging) data.sourceLabel else "BATTERY",
             data.percentage.toInt(),
             data.voltageVolts,
-            data.currentMa
+            data.currentMa,
+            data.tempFahrenheit,
+            getDeviceStateLabel()
         )
         return title to body
     }
 
     private fun buildNotification(
         data: PowerTelemetry,
+        deltaWatts: Double,
         titleOverride: String? = null,
         bodyOverride: String? = null
     ): Notification {
-        val (defaultTitle, defaultBody) = formatNotificationText(data)
+        val (defaultTitle, defaultBody) = formatNotificationText(data, deltaWatts)
         val title = titleOverride ?: defaultTitle
         val body = bodyOverride ?: defaultBody
         lastTitle = title
@@ -265,6 +311,7 @@ class WattMeterService : Service() {
             .setSmallIcon(boltIcon)
             .setContentTitle(title)
             .setContentText(body)
+            .setStyle(Notification.BigTextStyle().bigText(body))
             .setCategory(Notification.CATEGORY_STATUS)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -283,11 +330,27 @@ class WattMeterService : Service() {
 @Composable
 fun WattMeterScreen() {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val stabilizer = remember { MedianCurrentStabilizer(windowSize = 5) }
+    var isForeground by remember { mutableStateOf(true) }
     var latestIntent by remember {
         mutableStateOf(context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)))
     }
     var telemetry by remember { mutableStateOf(readBatteryTelemetry(context, latestIntent, stabilizer)) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> isForeground = true
+                Lifecycle.Event.ON_PAUSE -> isForeground = false
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     DisposableEffect(context) {
         val receiver = object : BroadcastReceiver() {
@@ -303,9 +366,8 @@ fun WattMeterScreen() {
         }
     }
 
-    // Background-thread 1 Hz polling so the Main UI thread stays 100% smooth
-    LaunchedEffect(Unit) {
-        while (true) {
+    LaunchedEffect(isForeground) {
+        while (isForeground) {
             val next = withContext(Dispatchers.IO) {
                 readBatteryTelemetry(context, latestIntent, stabilizer)
             }
@@ -474,6 +536,7 @@ class MedianCurrentStabilizer(private val windowSize: Int) {
     private val samples = ArrayDeque<Double>()
     private var lastCharging: Boolean? = null
 
+    @Synchronized
     fun update(rawSignedMa: Double, isCharging: Boolean): Double {
         if (lastCharging != isCharging) {
             samples.clear()
@@ -500,6 +563,9 @@ fun readBatteryTelemetry(
 
     val voltageMv = intent?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0) ?: 0
     val voltageV = voltageMv / 1000.0
+
+    val tempTenthsC = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
+    val tempF = (tempTenthsC / 10.0) * 9.0 / 5.0 + 32.0
 
     val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
     val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
@@ -532,6 +598,7 @@ fun readBatteryTelemetry(
         voltageVolts = voltageV,
         currentMa = steadyMa,
         watts = watts,
+        tempFahrenheit = tempF,
         maxChargerWatts = maxChargerWatts,
         isCharging = isCharging,
         sourceLabel = sourceLabel
