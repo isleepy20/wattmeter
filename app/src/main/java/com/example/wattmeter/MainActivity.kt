@@ -62,6 +62,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -83,8 +86,167 @@ data class PowerTelemetry(
     val isCharging: Boolean = false,
     val isWireless: Boolean = false,
     val sourceLabel: String = "BATTERY",
-    val etaMinutes: Int? = null
+    val etaMinutes: Int? = null,
+    val updatedAtMs: Long = 0L
 )
+
+object TelemetryRepository {
+    private val _telemetry = MutableStateFlow(PowerTelemetry())
+    val telemetry: StateFlow<PowerTelemetry> = _telemetry.asStateFlow()
+
+    @Volatile
+    private var lastNonZeroChargeCurrentMa: Double = 0.0
+    @Volatile
+    private var lastNonZeroChargeAtMs: Long = 0L
+
+    fun publish(data: PowerTelemetry) {
+        _telemetry.value = data
+    }
+
+    suspend fun sampleBurst(context: Context, stickyIntent: Intent?): PowerTelemetry {
+        val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val samples = DoubleArray(5)
+        for (i in samples.indices) {
+            samples[i] = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) / 1000.0
+            if (i < samples.lastIndex) delay(60L)
+        }
+        samples.sort()
+        val trimmedCurrentMa = (samples[1] + samples[2] + samples[3]) / 3.0
+        val result = buildTelemetry(context, stickyIntent, bm, trimmedCurrentMa)
+        publish(result)
+        return result
+    }
+
+    fun sampleSync(context: Context, stickyIntent: Intent?): PowerTelemetry {
+        val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val rawCurrentMa = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) / 1000.0
+        val result = buildTelemetry(context, stickyIntent, bm, rawCurrentMa)
+        publish(result)
+        return result
+    }
+
+    private fun buildTelemetry(
+        context: Context,
+        stickyIntent: Intent?,
+        bm: BatteryManager,
+        rawCurrentMa: Double
+    ): PowerTelemetry {
+        val intent = stickyIntent ?: context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val now = SystemClock.elapsedRealtime()
+
+        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val pct = if (level >= 0 && scale > 0) (level * 100.0 / scale) else 0.0
+
+        val voltageMv = intent?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0) ?: 0
+        val voltageVolts = voltageMv / 1000.0
+
+        val tempTenthsC = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
+        val tempFahrenheit = (tempTenthsC / 10.0) * 9.0 / 5.0 + 32.0
+
+        val plugged = intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            (plugged != 0 && status != BatteryManager.BATTERY_STATUS_DISCHARGING && rawCurrentMa > 0.0)
+        val isWireless = plugged == BatteryManager.BATTERY_PLUGGED_WIRELESS
+
+        val sourceLabel = when (plugged) {
+            BatteryManager.BATTERY_PLUGGED_AC -> "AC"
+            BatteryManager.BATTERY_PLUGGED_USB -> "USB"
+            BatteryManager.BATTERY_PLUGGED_WIRELESS -> "WIRELESS"
+            else -> "BATTERY"
+        }
+
+        val maxCurrentUa = intent?.getIntExtra("max_charging_current", -1) ?: -1
+        val maxVoltageUv = intent?.getIntExtra("max_charging_voltage", -1) ?: -1
+        val maxChargerWatts = if (maxCurrentUa > 0 && maxVoltageUv > 0) {
+            (maxCurrentUa / 1_000_000.0) * (maxVoltageUv / 1_000_000.0)
+        } else null
+
+        var effectiveRawMa = rawCurrentMa
+        if (isCharging && abs(effectiveRawMa) < 15.0) {
+            val avgMa = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE) / 1000.0
+            if (abs(avgMa) >= 15.0) {
+                effectiveRawMa = avgMa
+            } else if (lastNonZeroChargeCurrentMa > 15.0 && (now - lastNonZeroChargeAtMs) < 3500L) {
+                effectiveRawMa = lastNonZeroChargeCurrentMa
+            }
+        }
+
+        val currentMa = when {
+            isCharging && effectiveRawMa < 0 -> abs(effectiveRawMa)
+            !isCharging && effectiveRawMa > 0 -> -effectiveRawMa
+            else -> effectiveRawMa
+        }
+
+        if (isCharging && currentMa > 15.0) {
+            lastNonZeroChargeCurrentMa = currentMa
+            lastNonZeroChargeAtMs = now
+        } else if (!isCharging) {
+            lastNonZeroChargeCurrentMa = 0.0
+        }
+
+        val watts = voltageVolts * (currentMa / 1000.0)
+        val absWatts = abs(watts)
+
+        val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val isScreenOn = pm.isInteractive
+        val isModemActive = SystemLoadTracker.isModemEnabled(context)
+
+        val sysWatts = SystemLoadTracker.updateAndEstimate(
+            context = context,
+            isCharging = isCharging,
+            isScreenOn = isScreenOn,
+            isModemOn = isModemActive,
+            batteryWattsAbs = absWatts
+        )
+
+        val estimatedCableWatts = if (isCharging && absWatts > 0.05) {
+            val currentAmps = abs(currentMa) / 1000.0
+            val i2rLossWatts = currentAmps * currentAmps * 0.045
+            val efficiency = when {
+                isWireless -> 0.76
+                absWatts >= 12.0 || (maxChargerWatts ?: 0.0) >= 18.0 -> 0.92
+                plugged == BatteryManager.BATTERY_PLUGGED_AC -> 0.89
+                else -> 0.87
+            }
+            (absWatts + sysWatts + i2rLossWatts) / efficiency
+        } else {
+            null
+        }
+
+        val etaMinutes = if (isCharging && currentMa > 50.0 && pct < 100.0) {
+            val chargeCounterUah = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
+            val remainingMah = if (chargeCounterUah > 0 && pct > 1.0) {
+                val estimatedFullMah = (chargeCounterUah / 1000.0) / (pct / 100.0)
+                (estimatedFullMah - (chargeCounterUah / 1000.0)).coerceAtLeast(0.0)
+            } else {
+                ((100.0 - pct) / 100.0) * 4500.0
+            }
+            val hours = remainingMah / currentMa
+            (hours * 60.0).roundToInt().coerceIn(1, 600)
+        } else {
+            null
+        }
+
+        return PowerTelemetry(
+            percentage = pct,
+            voltageVolts = voltageVolts,
+            currentMa = currentMa,
+            watts = watts,
+            tempFahrenheit = tempFahrenheit,
+            maxChargerWatts = maxChargerWatts,
+            estimatedCableWatts = estimatedCableWatts,
+            estimatedSystemWatts = sysWatts,
+            isModemActive = isModemActive,
+            isCharging = isCharging,
+            isWireless = isWireless,
+            sourceLabel = sourceLabel,
+            etaMinutes = etaMinutes,
+            updatedAtMs = now
+        )
+    }
+}
 
 class MainActivity : ComponentActivity() {
 
@@ -228,7 +390,6 @@ object SystemLoadTracker {
 
         val netMbps = sampleNetworkMbps()
 
-        // Learn unplugged idle/normal baselines after a 4s settle window
         if (!isCharging && batteryWattsAbs in 0.15..12.0 && (now - lastStateFlipMs) >= 4000L && netMbps < 2.0) {
             val alpha = 0.05
             when {
@@ -237,7 +398,6 @@ object SystemLoadTracker {
                 !isScreenOn && isModemOn -> baselineOff5g = baselineOff5g * (1.0 - alpha) + batteryWattsAbs * alpha
                 else -> baselineOffNo5g = baselineOffNo5g * (1.0 - alpha) + batteryWattsAbs * alpha
             }
-            // Enforce physical monotonicity: 5G ON >= 5G OFF
             if (baselineOff5g < baselineOffNo5g + 0.15) {
                 baselineOff5g = baselineOffNo5g + 0.15
             }
@@ -260,7 +420,6 @@ object SystemLoadTracker {
             else -> baselineOffNo5g
         }
 
-        // Dynamic live adjustments during charging (brightness + active radio traffic + thermal leakage)
         val brightnessAdd = if (isScreenOn) {
             val frac = readBrightnessFraction(context)
             ((frac - 0.35) * 1.65).coerceIn(-0.35, 1.45)
@@ -317,7 +476,7 @@ class WattMeterService : Service() {
         createNotificationChannel()
         latestIntent = registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
 
-        val initial = readBatteryTelemetrySync(this, latestIntent)
+        val initial = TelemetryRepository.sampleSync(this, latestIntent)
         val notification = buildNotification(initial)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -337,14 +496,14 @@ class WattMeterService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         serviceScope.launch {
             while (isActive) {
-                val data = readBatteryTelemetryBurst(this@WattMeterService, latestIntent)
+                val data = TelemetryRepository.sampleBurst(this@WattMeterService, latestIntent)
                 val (title, body) = formatNotificationText(data)
                 if (title != lastTitle || body != lastBody) {
                     lastTitle = title
                     lastBody = body
                     nm.notify(NOTIF_ID, buildNotification(data, title, body))
                 }
-                delay(1000L)
+                delay(750L)
             }
         }
     }
@@ -512,7 +671,7 @@ class WattMeterService : Service() {
 fun WattMeterScreen() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    var telemetry by remember { mutableStateOf(PowerTelemetry()) }
+    val telemetry by TelemetryRepository.telemetry.collectAsState()
     var isVisible by remember { mutableStateOf(true) }
 
     DisposableEffect(lifecycleOwner) {
@@ -527,31 +686,18 @@ fun WattMeterScreen() {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    DisposableEffect(context, isVisible) {
-        var latestIntent: Intent? = null
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(c: Context?, intent: Intent?) {
-                if (intent != null) latestIntent = intent
-            }
-        }
-        latestIntent = context.registerReceiver(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        onDispose {
-            try {
-                context.unregisterReceiver(receiver)
-            } catch (_: Exception) {
-            }
-        }
-    }
-
+    // Fallback polling only if the foreground service isn't updating (e.g. notification permission denied)
     LaunchedEffect(isVisible) {
         if (!isVisible) return@LaunchedEffect
         while (isActive) {
-            val fresh = withContext(Dispatchers.IO) {
-                val sticky = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-                readBatteryTelemetryBurst(context, sticky)
+            val ageMs = SystemClock.elapsedRealtime() - telemetry.updatedAtMs
+            if (telemetry.updatedAtMs == 0L || ageMs > 2000L) {
+                withContext(Dispatchers.IO) {
+                    val sticky = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                    TelemetryRepository.sampleBurst(context, sticky)
+                }
             }
-            telemetry = fresh
-            delay(500L)
+            delay(1000L)
         }
     }
 
@@ -723,125 +869,4 @@ private fun MetricItem(label: String, value: String) {
             fontWeight = FontWeight.SemiBold
         )
     }
-}
-
-private suspend fun readBatteryTelemetryBurst(context: Context, stickyIntent: Intent?): PowerTelemetry {
-    val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-    val samples = DoubleArray(5)
-    for (i in samples.indices) {
-        samples[i] = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) / 1000.0
-        if (i < samples.lastIndex) delay(100L)
-    }
-    samples.sort()
-    val trimmedCurrentMa = (samples[1] + samples[2] + samples[3]) / 3.0
-    return buildTelemetry(context, stickyIntent, bm, trimmedCurrentMa)
-}
-
-private fun readBatteryTelemetrySync(context: Context, stickyIntent: Intent?): PowerTelemetry {
-    val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-    val currentMa = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) / 1000.0
-    return buildTelemetry(context, stickyIntent, bm, currentMa)
-}
-
-private fun buildTelemetry(
-    context: Context,
-    stickyIntent: Intent?,
-    bm: BatteryManager,
-    rawCurrentMa: Double
-): PowerTelemetry {
-    val intent = stickyIntent ?: context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-
-    val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-    val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-    val pct = if (level >= 0 && scale > 0) (level * 100.0 / scale) else 0.0
-
-    val voltageMv = intent?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0) ?: 0
-    val voltageVolts = voltageMv / 1000.0
-
-    val tempTenthsC = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
-    val tempFahrenheit = (tempTenthsC / 10.0) * 9.0 / 5.0 + 32.0
-
-    val plugged = intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
-    val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-    val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-        (plugged != 0 && status != BatteryManager.BATTERY_STATUS_DISCHARGING && rawCurrentMa > 0.0)
-    val isWireless = plugged == BatteryManager.BATTERY_PLUGGED_WIRELESS
-
-    val sourceLabel = when (plugged) {
-        BatteryManager.BATTERY_PLUGGED_AC -> "AC"
-        BatteryManager.BATTERY_PLUGGED_USB -> "USB"
-        BatteryManager.BATTERY_PLUGGED_WIRELESS -> "WIRELESS"
-        else -> "BATTERY"
-    }
-
-    val maxCurrentUa = intent?.getIntExtra("max_charging_current", -1) ?: -1
-    val maxVoltageUv = intent?.getIntExtra("max_charging_voltage", -1) ?: -1
-    val maxChargerWatts = if (maxCurrentUa > 0 && maxVoltageUv > 0) {
-        (maxCurrentUa / 1_000_000.0) * (maxVoltageUv / 1_000_000.0)
-    } else null
-
-    val currentMa = when {
-        isCharging && rawCurrentMa < 0 -> abs(rawCurrentMa)
-        !isCharging && rawCurrentMa > 0 -> -rawCurrentMa
-        else -> rawCurrentMa
-    }
-
-    val watts = voltageVolts * (currentMa / 1000.0)
-    val absWatts = abs(watts)
-
-    val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-    val isScreenOn = pm.isInteractive
-    val isModemActive = SystemLoadTracker.isModemEnabled(context)
-
-    val sysWatts = SystemLoadTracker.updateAndEstimate(
-        context = context,
-        isCharging = isCharging,
-        isScreenOn = isScreenOn,
-        isModemOn = isModemActive,
-        batteryWattsAbs = absWatts
-    )
-
-    val estimatedCableWatts = if (isCharging && absWatts > 0.05) {
-        val currentAmps = abs(currentMa) / 1000.0
-        val i2rLossWatts = currentAmps * currentAmps * 0.045
-        val efficiency = when {
-            isWireless -> 0.76
-            absWatts >= 12.0 || (maxChargerWatts ?: 0.0) >= 18.0 -> 0.92
-            plugged == BatteryManager.BATTERY_PLUGGED_AC -> 0.89
-            else -> 0.87
-        }
-        (absWatts + sysWatts + i2rLossWatts) / efficiency
-    } else {
-        null
-    }
-
-    val etaMinutes = if (isCharging && currentMa > 50.0 && pct < 100.0) {
-        val chargeCounterUah = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
-        val remainingMah = if (chargeCounterUah > 0 && pct > 1.0) {
-            val estimatedFullMah = (chargeCounterUah / 1000.0) / (pct / 100.0)
-            (estimatedFullMah - (chargeCounterUah / 1000.0)).coerceAtLeast(0.0)
-        } else {
-            ((100.0 - pct) / 100.0) * 4500.0
-        }
-        val hours = remainingMah / currentMa
-        (hours * 60.0).roundToInt().coerceIn(1, 600)
-    } else {
-        null
-    }
-
-    return PowerTelemetry(
-        percentage = pct,
-        voltageVolts = voltageVolts,
-        currentMa = currentMa,
-        watts = watts,
-        tempFahrenheit = tempFahrenheit,
-        maxChargerWatts = maxChargerWatts,
-        estimatedCableWatts = estimatedCableWatts,
-        estimatedSystemWatts = sysWatts,
-        isModemActive = isModemActive,
-        isCharging = isCharging,
-        isWireless = isWireless,
-        sourceLabel = sourceLabel,
-        etaMinutes = etaMinutes
-    )
 }
