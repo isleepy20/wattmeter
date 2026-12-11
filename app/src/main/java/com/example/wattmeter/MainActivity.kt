@@ -18,6 +18,7 @@ import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.drawable.Icon
+import android.net.TrafficStats
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
@@ -49,13 +50,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -66,20 +67,23 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 data class PowerTelemetry(
     val percentage: Double = 0.0,
     val voltageVolts: Double = 0.0,
     val currentMa: Double = 0.0,
     val watts: Double = 0.0,
-    val estInputWatts: Double? = null,
-    val systemDrawWatts: Double = 0.0,
-    val modemOn: Boolean = true,
     val tempFahrenheit: Double = 0.0,
     val maxChargerWatts: Double? = null,
-    val minutesUntilFull: Long? = null,
+    val estimatedCableWatts: Double? = null,
+    val estimatedSystemWatts: Double = 0.0,
+    val isModemActive: Boolean = true,
     val isCharging: Boolean = false,
-    val sourceLabel: String = "BATTERY"
+    val isWireless: Boolean = false,
+    val sourceLabel: String = "BATTERY",
+    val etaMinutes: Int? = null
 )
 
 class MainActivity : ComponentActivity() {
@@ -132,17 +136,174 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+object SystemLoadTracker {
+    private const val PREFS_NAME = "wattmeter_sys_load_v4"
+    private const val KEY_ON_5G = "on_5g"
+    private const val KEY_ON_NO5G = "on_no5g"
+    private const val KEY_OFF_5G = "off_5g"
+    private const val KEY_OFF_NO5G = "off_no5g"
+
+    @Volatile
+    private var loaded = false
+    private var baselineOn5g = 2.40
+    private var baselineOnNo5g = 1.65
+    private var baselineOff5g = 0.95
+    private var baselineOffNo5g = 0.55
+
+    private var lastScreenOn: Boolean? = null
+    private var lastModemOn: Boolean? = null
+    private var lastStateFlipMs: Long = 0L
+
+    private var lastTrafficBytes: Long = -1L
+    private var lastTrafficTimeMs: Long = 0L
+
+    private fun ensureLoaded(context: Context) {
+        if (loaded) return
+        synchronized(this) {
+            if (loaded) return
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            baselineOn5g = prefs.getFloat(KEY_ON_5G, 2.40f).toDouble()
+            baselineOnNo5g = prefs.getFloat(KEY_ON_NO5G, 1.65f).toDouble()
+            baselineOff5g = prefs.getFloat(KEY_OFF_5G, 0.95f).toDouble()
+            baselineOffNo5g = prefs.getFloat(KEY_OFF_NO5G, 0.55f).toDouble()
+            loaded = true
+        }
+    }
+
+    fun isModemEnabled(context: Context): Boolean {
+        return try {
+            val cr = context.contentResolver
+            val airplane = Settings.Global.getInt(cr, Settings.Global.AIRPLANE_MODE_ON, 0) == 1
+            if (airplane) return false
+            Settings.Global.getInt(cr, "mobile_data", 1) == 1
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun readBrightnessFraction(context: Context): Double {
+        return try {
+            val b = Settings.System.getInt(
+                context.contentResolver,
+                Settings.System.SCREEN_BRIGHTNESS,
+                110
+            )
+            (b.coerceIn(0, 255)) / 255.0
+        } catch (_: Exception) {
+            0.43
+        }
+    }
+
+    private fun sampleNetworkMbps(): Double {
+        val now = SystemClock.elapsedRealtime()
+        val rx = TrafficStats.getTotalRxBytes()
+        val tx = TrafficStats.getTotalTxBytes()
+        if (rx < 0L || tx < 0L) return 0.0
+        val total = rx + tx
+        val prevBytes = lastTrafficBytes
+        val prevTime = lastTrafficTimeMs
+        lastTrafficBytes = total
+        lastTrafficTimeMs = now
+        if (prevBytes < 0L || now <= prevTime) return 0.0
+        val dtSec = (now - prevTime) / 1000.0
+        val deltaBytes = (total - prevBytes).coerceAtLeast(0L)
+        return (deltaBytes * 8.0) / (dtSec * 1_000_000.0)
+    }
+
+    @Synchronized
+    fun updateAndEstimate(
+        context: Context,
+        isCharging: Boolean,
+        isScreenOn: Boolean,
+        isModemOn: Boolean,
+        batteryWattsAbs: Double
+    ): Double {
+        ensureLoaded(context)
+        val now = SystemClock.elapsedRealtime()
+        if (lastScreenOn != isScreenOn || lastModemOn != isModemOn) {
+            lastScreenOn = isScreenOn
+            lastModemOn = isModemOn
+            lastStateFlipMs = now
+        }
+
+        val netMbps = sampleNetworkMbps()
+
+        // Learn unplugged idle/normal baselines after a 4s settle window
+        if (!isCharging && batteryWattsAbs in 0.15..12.0 && (now - lastStateFlipMs) >= 4000L && netMbps < 2.0) {
+            val alpha = 0.05
+            when {
+                isScreenOn && isModemOn -> baselineOn5g = baselineOn5g * (1.0 - alpha) + batteryWattsAbs * alpha
+                isScreenOn && !isModemOn -> baselineOnNo5g = baselineOnNo5g * (1.0 - alpha) + batteryWattsAbs * alpha
+                !isScreenOn && isModemOn -> baselineOff5g = baselineOff5g * (1.0 - alpha) + batteryWattsAbs * alpha
+                else -> baselineOffNo5g = baselineOffNo5g * (1.0 - alpha) + batteryWattsAbs * alpha
+            }
+            // Enforce physical monotonicity: 5G ON >= 5G OFF
+            if (baselineOff5g < baselineOffNo5g + 0.15) {
+                baselineOff5g = baselineOffNo5g + 0.15
+            }
+            if (baselineOn5g < baselineOnNo5g + 0.25) {
+                baselineOn5g = baselineOnNo5g + 0.25
+            }
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putFloat(KEY_ON_5G, baselineOn5g.toFloat())
+                .putFloat(KEY_ON_NO5G, baselineOnNo5g.toFloat())
+                .putFloat(KEY_OFF_5G, baselineOff5g.toFloat())
+                .putFloat(KEY_OFF_NO5G, baselineOffNo5g.toFloat())
+                .apply()
+        }
+
+        val base = when {
+            isScreenOn && isModemOn -> baselineOn5g
+            isScreenOn && !isModemOn -> baselineOnNo5g
+            !isScreenOn && isModemOn -> baselineOff5g
+            else -> baselineOffNo5g
+        }
+
+        // Dynamic live adjustments during charging (brightness + active radio traffic + thermal leakage)
+        val brightnessAdd = if (isScreenOn) {
+            val frac = readBrightnessFraction(context)
+            ((frac - 0.35) * 1.65).coerceIn(-0.35, 1.45)
+        } else {
+            0.0
+        }
+
+        val trafficAdd = when {
+            netMbps >= 20.0 -> if (isModemOn) 1.35 else 0.75
+            netMbps >= 5.0 -> if (isModemOn) 0.80 else 0.45
+            netMbps >= 0.5 -> if (isModemOn) 0.35 else 0.20
+            else -> 0.0
+        }
+
+        val thermalAdd = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+                when (pm.currentThermalStatus) {
+                    PowerManager.THERMAL_STATUS_MODERATE -> 0.25
+                    PowerManager.THERMAL_STATUS_SEVERE -> 0.45
+                    PowerManager.THERMAL_STATUS_CRITICAL,
+                    PowerManager.THERMAL_STATUS_EMERGENCY,
+                    PowerManager.THERMAL_STATUS_SHUTDOWN -> 0.70
+                    else -> 0.0
+                }
+            } catch (_: Exception) {
+                0.0
+            }
+        } else {
+            0.0
+        }
+
+        return (base + brightnessAdd + trafficAdd + thermalAdd).coerceAtLeast(0.30)
+    }
+}
+
 class WattMeterService : Service() {
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private val filter = TrimmedPowerFilter(windowSize = 5)
     @Volatile
     private var latestIntent: Intent? = null
     private lateinit var boltIcon: Icon
     private var lastTitle: String? = null
     private var lastBody: String? = null
-    private var sessionPeakWatts: Double = 0.0
-    private var previousWatts: Double? = null
-    private var wasCharging: Boolean? = null
 
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -156,10 +317,8 @@ class WattMeterService : Service() {
         createNotificationChannel()
         latestIntent = registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
 
-        val initial = readBatteryTelemetry(this, latestIntent, filter)
-        updatePeak(initial)
-        previousWatts = initial.watts
-        val notification = buildNotification(initial, deltaWatts = 0.0)
+        val initial = readBatteryTelemetrySync(this, latestIntent)
+        val notification = buildNotification(initial)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
@@ -178,17 +337,14 @@ class WattMeterService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         serviceScope.launch {
             while (isActive) {
-                delay(2000L)
-                val data = readBatteryTelemetry(this@WattMeterService, latestIntent, filter)
-                updatePeak(data)
-                val delta = data.watts - (previousWatts ?: data.watts)
-                previousWatts = data.watts
-                val (title, body) = formatNotificationText(data, delta)
+                val data = readBatteryTelemetryBurst(this@WattMeterService, latestIntent)
+                val (title, body) = formatNotificationText(data)
                 if (title != lastTitle || body != lastBody) {
                     lastTitle = title
                     lastBody = body
-                    nm.notify(NOTIF_ID, buildNotification(data, delta, title, body))
+                    nm.notify(NOTIF_ID, buildNotification(data, title, body))
                 }
+                delay(1000L)
             }
         }
     }
@@ -205,18 +361,6 @@ class WattMeterService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
-
-    private fun updatePeak(data: PowerTelemetry) {
-        if (wasCharging != data.isCharging) {
-            sessionPeakWatts = 0.0
-            previousWatts = data.watts
-            wasCharging = data.isCharging
-        }
-        val absW = abs(data.watts)
-        if (absW > sessionPeakWatts) {
-            sessionPeakWatts = absW
-        }
-    }
 
     private fun getDeviceStateLabel(): String {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -241,8 +385,8 @@ class WattMeterService : Service() {
             lineTo(16f, 40f)
             lineTo(34f, 40f)
             lineTo(29f, 66f)
-            lineTo(56f, 30f)
-            lineTo(38f, 30f)
+            lineTo(56f, 32f)
+            lineTo(38f, 32f)
             close()
         }
         canvas.drawPath(path, paint)
@@ -252,93 +396,114 @@ class WattMeterService : Service() {
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Live WattMeter",
+            "Live Wattage Monitor",
             NotificationManager.IMPORTANCE_DEFAULT
         ).apply {
-            description = "Displays live charging wattage on the lock screen and notification shade"
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            description = "Live battery and cable power draw"
             setSound(null, null)
             enableVibration(false)
+            enableLights(false)
             setShowBadge(false)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(channel)
     }
 
-    private fun formatNotificationText(data: PowerTelemetry, deltaWatts: Double): Pair<String, String> {
-        val absW = abs(data.watts)
-        val dir = if (data.isCharging) "IN" else "OUT"
-        val deltaTag = if (abs(deltaWatts) >= 0.25) {
-            String.format(Locale.US, " (%+.2f W)", deltaWatts)
-        } else {
-            ""
-        }
-        val estTag = data.estInputWatts?.let {
-            String.format(Locale.US, " • ~%.1f W %s", it, if (data.sourceLabel == "WIRELESS") "PAD" else "CABLE")
-        } ?: ""
-        val etaTag = data.minutesUntilFull?.let { " • ~${it}m left" } ?: ""
-        val modemTag = if (data.modemOn) "5G ON" else "5G OFF"
+    private fun formatNotificationText(data: PowerTelemetry): Pair<String, String> {
+        val modemLabel = if (data.isModemActive) "5G ON" else "5G OFF"
+        val stateLabel = getDeviceStateLabel()
 
-        val title = String.format(
-            Locale.US,
-            "%.2f W %s%s%s",
-            absW,
-            dir,
-            deltaTag,
-            estTag
-        )
-        val body = String.format(
-            Locale.US,
-            "%s • %d%% • %.3f V • %.1f mA • SYS ~%.2f W (%s) • %.1f°F (%s)%s • PEAK %.2f W",
-            if (data.isCharging) data.sourceLabel else "BATTERY",
-            data.percentage.toInt(),
-            data.voltageVolts,
-            data.currentMa,
-            data.systemDrawWatts,
-            modemTag,
-            data.tempFahrenheit,
-            getDeviceStateLabel(),
-            etaTag,
-            sessionPeakWatts
-        )
-        return title to body
+        if (data.isCharging) {
+            val cableTag = if (data.isWireless) "PAD" else "CABLE"
+            val cablePart = data.estimatedCableWatts?.let {
+                String.format(Locale.US, " • ~%.1f W %s", it, cableTag)
+            } ?: ""
+            val title = String.format(Locale.US, "%.2f W IN%s", abs(data.watts), cablePart)
+
+            val capPart = data.maxChargerWatts?.let {
+                String.format(Locale.US, " (%.0fW CAP)", it)
+            } ?: ""
+            val etaPart = data.etaMinutes?.let { mins ->
+                if (mins >= 60) " • ~${mins / 60}h ${mins % 60}m left" else " • ~${mins}m left"
+            } ?: ""
+
+            val line1 = String.format(
+                Locale.US,
+                "%s%s • %d%% • %.3f V • %.1f mA",
+                data.sourceLabel,
+                capPart,
+                data.percentage.roundToInt(),
+                data.voltageVolts,
+                data.currentMa
+            )
+            val line2 = String.format(
+                Locale.US,
+                "SYS ~%.2f W (%s) • %.1f°F (%s)%s",
+                data.estimatedSystemWatts,
+                modemLabel,
+                data.tempFahrenheit,
+                stateLabel,
+                etaPart
+            )
+            return title to "$line1\n$line2"
+        } else {
+            val title = String.format(Locale.US, "%.2f W OUT", abs(data.watts))
+            val line1 = String.format(
+                Locale.US,
+                "%s • %d%% • %.3f V • %.1f mA",
+                data.sourceLabel,
+                data.percentage.roundToInt(),
+                data.voltageVolts,
+                data.currentMa
+            )
+            val line2 = String.format(
+                Locale.US,
+                "%s • %.1f°F (%s)",
+                modemLabel,
+                data.tempFahrenheit,
+                stateLabel
+            )
+            return title to "$line1\n$line2"
+        }
     }
 
     private fun buildNotification(
         data: PowerTelemetry,
-        deltaWatts: Double,
-        titleOverride: String? = null,
-        bodyOverride: String? = null
+        preTitle: String? = null,
+        preBody: String? = null
     ): Notification {
-        val (defaultTitle, defaultBody) = formatNotificationText(data, deltaWatts)
-        val title = titleOverride ?: defaultTitle
-        val body = bodyOverride ?: defaultBody
-        lastTitle = title
-        lastBody = body
-
-        val openAppIntent = PendingIntent.getActivity(
+        val (title, body) = if (preTitle != null && preBody != null) {
+            preTitle to preBody
+        } else {
+            formatNotificationText(data)
+        }
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, MainActivity::class.java),
+            launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(boltIcon)
             .setContentTitle(title)
-            .setContentText(body)
+            .setContentText(body.replace("\n", " • "))
             .setStyle(Notification.BigTextStyle().bigText(body))
-            .setCategory(Notification.CATEGORY_STATUS)
+            .setContentIntent(pendingIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setShowWhen(false)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .setContentIntent(openAppIntent)
+            .setCategory(Notification.CATEGORY_STATUS)
+            .setColor(if (data.isCharging) 0xFF00E676.toInt() else 0xFFFF9100.toInt())
             .build()
     }
 
     companion object {
-        private const val CHANNEL_ID = "wattmeter_live_v3"
+        private const val CHANNEL_ID = "wattmeter_live_v4"
         private const val NOTIF_ID = 1001
     }
 }
@@ -347,70 +512,71 @@ class WattMeterService : Service() {
 fun WattMeterScreen() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val filter = remember { TrimmedPowerFilter(windowSize = 5) }
-    var isForeground by remember { mutableStateOf(true) }
-    var latestIntent by remember {
-        mutableStateOf(context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)))
-    }
-    var telemetry by remember { mutableStateOf(readBatteryTelemetry(context, latestIntent, filter)) }
+    var telemetry by remember { mutableStateOf(PowerTelemetry()) }
+    var isVisible by remember { mutableStateOf(true) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> isForeground = true
-                Lifecycle.Event.ON_PAUSE -> isForeground = false
-                else -> {}
+                Lifecycle.Event.ON_RESUME -> isVisible = true
+                Lifecycle.Event.ON_PAUSE -> isVisible = false
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-        }
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    DisposableEffect(context) {
+    DisposableEffect(context, isVisible) {
+        var latestIntent: Intent? = null
         val receiver = object : BroadcastReceiver() {
-            override fun onReceive(ctx: Context?, intent: Intent?) {
-                if (intent != null) {
-                    latestIntent = intent
-                }
+            override fun onReceive(c: Context?, intent: Intent?) {
+                if (intent != null) latestIntent = intent
             }
         }
-        context.registerReceiver(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        latestIntent = context.registerReceiver(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         onDispose {
-            context.unregisterReceiver(receiver)
+            try {
+                context.unregisterReceiver(receiver)
+            } catch (_: Exception) {
+            }
         }
     }
 
-    LaunchedEffect(isForeground) {
-        while (isForeground) {
-            val next = withContext(Dispatchers.IO) {
-                readBatteryTelemetry(context, latestIntent, filter)
+    LaunchedEffect(isVisible) {
+        if (!isVisible) return@LaunchedEffect
+        while (isActive) {
+            val fresh = withContext(Dispatchers.IO) {
+                val sticky = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                readBatteryTelemetryBurst(context, sticky)
             }
-            telemetry = next
-            delay(1000L)
+            telemetry = fresh
+            delay(500L)
         }
     }
 
     val absWatts = abs(telemetry.watts)
-    val maxScaleWatts = (telemetry.maxChargerWatts ?: 30.0).coerceAtLeast(15.0).toFloat()
+    val gaugeMaxWatts = if (telemetry.isCharging) {
+        max(25.0, max(telemetry.maxChargerWatts ?: 25.0, (telemetry.estimatedCableWatts ?: absWatts) * 1.15))
+    } else {
+        max(10.0, absWatts * 1.25)
+    }
 
-    val animatedSweep by animateFloatAsState(
-        targetValue = ((absWatts.toFloat() / maxScaleWatts).coerceIn(0f, 1f)) * 260f,
-        animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
-        label = "sweep"
+    val targetProgress = (absWatts / gaugeMaxWatts).toFloat().coerceIn(0f, 1f)
+    val animatedProgress by animateFloatAsState(
+        targetValue = targetProgress,
+        animationSpec = tween(durationMillis = 350, easing = FastOutSlowInEasing),
+        label = "gauge_progress"
     )
-
-    val isZero = absWatts < 0.01
 
     val accentColor by animateColorAsState(
         targetValue = when {
-            isZero -> Color(0xFF262A34)
-            telemetry.isCharging -> Color(0xFF00E5A3)
-            else -> Color(0xFFFF8A3D)
+            telemetry.isCharging -> Color(0xFF00E676)
+            absWatts > 0.05 -> Color(0xFFFF9100)
+            else -> Color(0xFF2B313C)
         },
-        animationSpec = tween(300),
-        label = "accent"
+        animationSpec = tween(durationMillis = 400),
+        label = "accent_color"
     )
 
     Column(
@@ -418,69 +584,68 @@ fun WattMeterScreen() {
             .fillMaxSize()
             .background(Color(0xFF050608))
             .systemBarsPadding()
-            .padding(horizontal = 24.dp, vertical = 32.dp),
+            .padding(horizontal = 24.dp, vertical = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween
     ) {
-        val maxTag = telemetry.maxChargerWatts?.let {
-            String.format(Locale.US, " • %.0fW MAX", it)
-        } ?: ""
+        val statusText = buildString {
+            append(if (telemetry.isCharging) "CHARGING • ${telemetry.sourceLabel}" else "DISCHARGING • ${telemetry.sourceLabel}")
+            telemetry.maxChargerWatts?.let {
+                if (telemetry.isCharging) append(String.format(Locale.US, " • %.0fW CAP", it))
+            }
+        }
 
         Box(
             modifier = Modifier
-                .background(Color(0xFF111319), RoundedCornerShape(50))
-                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .background(Color(0xFF101318), RoundedCornerShape(50))
+                .padding(horizontal = 18.dp, vertical = 8.dp)
         ) {
             Text(
-                text = when {
-                    isZero -> "IDLE • 0.00 W"
-                    telemetry.isCharging -> "CHARGING • ${telemetry.sourceLabel}$maxTag"
-                    else -> "DISCHARGING • BATTERY"
-                },
-                color = if (isZero) Color(0xFF5A6070) else accentColor,
+                text = statusText,
+                color = if (telemetry.isCharging) Color(0xFF00E676) else Color(0xFFFF9100),
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
-                letterSpacing = 1.2.sp
+                letterSpacing = 1.4.sp
             )
         }
 
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.size(280.dp)
+            modifier = Modifier.size(290.dp)
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val strokeWidth = 18.dp.toPx()
                 val inset = strokeWidth / 2f
                 val arcSize = Size(size.width - strokeWidth, size.height - strokeWidth)
-                val topLeft = Offset(inset, inset)
+                val startAngle = 140f
+                val sweepTotal = 260f
 
                 drawArc(
-                    color = Color(0xFF161922),
-                    startAngle = 140f,
-                    sweepAngle = 260f,
+                    color = Color(0xFF161A22),
+                    startAngle = startAngle,
+                    sweepAngle = sweepTotal,
                     useCenter = false,
-                    topLeft = topLeft,
+                    topLeft = Offset(inset, inset),
                     size = arcSize,
                     style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
                 )
 
-                if (!isZero && animatedSweep > 1f) {
+                if (animatedProgress > 0.005f) {
                     drawArc(
-                        color = accentColor.copy(alpha = 0.22f),
-                        startAngle = 140f,
-                        sweepAngle = animatedSweep,
+                        color = accentColor.copy(alpha = 0.20f),
+                        startAngle = startAngle,
+                        sweepAngle = sweepTotal * animatedProgress,
                         useCenter = false,
-                        topLeft = topLeft,
+                        topLeft = Offset(inset, inset),
                         size = arcSize,
-                        style = Stroke(width = strokeWidth + 14.dp.toPx(), cap = StrokeCap.Round)
+                        style = Stroke(width = strokeWidth * 1.65f, cap = StrokeCap.Round)
                     )
-
                     drawArc(
                         color = accentColor,
-                        startAngle = 140f,
-                        sweepAngle = animatedSweep,
+                        startAngle = startAngle,
+                        sweepAngle = sweepTotal * animatedProgress,
                         useCenter = false,
-                        topLeft = topLeft,
+                        topLeft = Offset(inset, inset),
                         size = arcSize,
                         style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
                     )
@@ -490,31 +655,28 @@ fun WattMeterScreen() {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
                     text = String.format(Locale.US, "%.2f", absWatts),
-                    color = if (isZero) Color(0xFF3E4452) else Color.White,
-                    fontSize = 52.sp,
+                    color = Color.White,
+                    fontSize = 58.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = (-1.5).sp
                 )
+                Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = if (isZero) "0 WATTS" else if (telemetry.isCharging) "WATTS IN" else "WATTS OUT",
-                    color = if (isZero) Color(0xFF3E4452) else Color(0xFF8A91A2),
+                    text = if (telemetry.isCharging) "WATTS IN" else "WATTS OUT",
+                    color = Color(0xFF7D8590),
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
-                    letterSpacing = 1.5.sp
+                    letterSpacing = 2.sp
                 )
-                telemetry.estInputWatts?.let { estW ->
-                    Spacer(modifier = Modifier.height(6.dp))
+                if (telemetry.isCharging && telemetry.estimatedCableWatts != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    val cableLabel = if (telemetry.isWireless) "EST PAD" else "EST CABLE"
                     Text(
-                        text = String.format(
-                            Locale.US,
-                            "~%.2f W %s",
-                            estW,
-                            if (telemetry.sourceLabel == "WIRELESS") "EST PAD" else "EST CABLE"
-                        ),
-                        color = Color(0xFF666D80),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        letterSpacing = 0.8.sp
+                        text = String.format(Locale.US, "~%.2f W %s", telemetry.estimatedCableWatts, cableLabel),
+                        color = Color(0xFF9AA4B2),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 1.sp
                     )
                 }
             }
@@ -523,13 +685,13 @@ fun WattMeterScreen() {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color(0xFF0E1016), RoundedCornerShape(20.dp))
-                .padding(vertical = 18.dp, horizontal = 12.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly
+                .background(Color(0xFF0D1015), RoundedCornerShape(20.dp))
+                .padding(horizontal = 20.dp, vertical = 18.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
             MetricItem(
                 label = "BATTERY",
-                value = "${telemetry.percentage.toInt()}%"
+                value = String.format(Locale.US, "%d%%", telemetry.percentage.roundToInt())
             )
             MetricItem(
                 label = "VOLTAGE",
@@ -548,243 +710,138 @@ private fun MetricItem(label: String, value: String) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
             text = label,
-            color = Color(0xFF666D80),
+            color = Color(0xFF6B7280),
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
-            letterSpacing = 1.sp
+            letterSpacing = 1.2.sp
         )
         Spacer(modifier = Modifier.height(4.dp))
         Text(
             text = value,
-            color = Color(0xFFECEFF4),
-            fontSize = 16.sp,
+            color = Color.White,
+            fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold
         )
     }
 }
 
-object SystemLoadTracker {
-    private var initialized = false
-    private var onModemOnW = 2.25
-    private var onModemOffW = 1.65
-    private var offModemOnW = 0.55
-    private var offModemOffW = 0.25
-    private var lastScreenState: Boolean? = null
-    private var screenFlipTimeMs = 0L
-    private var sampleCounter = 0
-
-    @Synchronized
-    private fun ensureInit(context: Context) {
-        if (initialized) return
-        val prefs = context.applicationContext.getSharedPreferences("wattmeter_sys_load_v3", Context.MODE_PRIVATE)
-        onModemOnW = prefs.getFloat("on_modem_on", 2.25f).toDouble()
-        onModemOffW = prefs.getFloat("on_modem_off", 1.65f).toDouble()
-        offModemOnW = prefs.getFloat("off_modem_on", 0.55f).toDouble()
-        offModemOffW = prefs.getFloat("off_modem_off", 0.25f).toDouble()
-        initialized = true
-    }
-
-    @Synchronized
-    fun recordDischarge(context: Context, wattsOut: Double, isScreenOn: Boolean, isModemOn: Boolean) {
-        ensureInit(context)
-        val now = SystemClock.elapsedRealtime()
-        if (lastScreenState != isScreenOn) {
-            lastScreenState = isScreenOn
-            screenFlipTimeMs = now
-        }
-        // Ignore the first 4 seconds after screen wake/sleep so CPU spikes don't pollute baseline
-        if (now - screenFlipTimeMs < 4000L) return
-
-        val alpha = 0.04
-        when {
-            isScreenOn && isModemOn && wattsOut in 0.4..8.0 ->
-                onModemOnW = onModemOnW * (1.0 - alpha) + wattsOut * alpha
-            isScreenOn && !isModemOn && wattsOut in 0.3..7.0 ->
-                onModemOffW = onModemOffW * (1.0 - alpha) + wattsOut * alpha
-            !isScreenOn && isModemOn && wattsOut in 0.05..3.0 ->
-                offModemOnW = offModemOnW * (1.0 - alpha) + wattsOut * alpha
-            !isScreenOn && !isModemOn && wattsOut in 0.03..2.5 ->
-                offModemOffW = offModemOffW * (1.0 - alpha) + wattsOut * alpha
-        }
-
-        sampleCounter++
-        if (sampleCounter % 15 == 0) {
-            context.applicationContext
-                .getSharedPreferences("wattmeter_sys_load_v3", Context.MODE_PRIVATE)
-                .edit()
-                .putFloat("on_modem_on", onModemOnW.toFloat())
-                .putFloat("on_modem_off", onModemOffW.toFloat())
-                .putFloat("off_modem_on", offModemOnW.toFloat())
-                .putFloat("off_modem_off", offModemOffW.toFloat())
-                .apply()
-        }
-    }
-
-    @Synchronized
-    fun currentSystemDraw(context: Context, isScreenOn: Boolean, isModemOn: Boolean): Double {
-        ensureInit(context)
-        return when {
-            isScreenOn && isModemOn -> onModemOnW
-            isScreenOn && !isModemOn -> onModemOffW
-            !isScreenOn && isModemOn -> offModemOnW
-            else -> offModemOffW
-        }
-    }
-}
-
-class TrimmedPowerFilter(private val windowSize: Int) {
-    private val maSamples = ArrayDeque<Double>()
-    private val wattSamples = ArrayDeque<Double>()
-    private var emaMa: Double? = null
-    private var emaWatts: Double? = null
-    private var lastCharging: Boolean? = null
-
-    @Synchronized
-    fun update(rawMa: Double, rawWatts: Double, isCharging: Boolean): Pair<Double, Double> {
-        if (lastCharging != isCharging) {
-            maSamples.clear()
-            wattSamples.clear()
-            emaMa = null
-            emaWatts = null
-            lastCharging = isCharging
-        }
-        if (maSamples.size >= windowSize) maSamples.removeFirst()
-        if (wattSamples.size >= windowSize) wattSamples.removeFirst()
-        maSamples.addLast(rawMa)
-        wattSamples.addLast(rawWatts)
-
-        val trimmedMa = trimmedMean(maSamples)
-        val trimmedW = trimmedMean(wattSamples)
-
-        val prevMa = emaMa
-        val prevW = emaWatts
-        return if (prevMa == null || prevW == null) {
-            emaMa = trimmedMa
-            emaWatts = trimmedW
-            trimmedMa to trimmedW
-        } else {
-            val alpha = if (abs(trimmedMa - prevMa) > 250.0) 0.70 else 0.35
-            val nextMa = prevMa + alpha * (trimmedMa - prevMa)
-            val nextW = prevW + alpha * (trimmedW - prevW)
-            emaMa = nextMa
-            emaWatts = nextW
-            nextMa to nextW
-        }
-    }
-
-    private fun trimmedMean(values: ArrayDeque<Double>): Double {
-        val sorted = values.sorted()
-        return if (sorted.size >= 5) {
-            sorted.subList(1, sorted.size - 1).average()
-        } else {
-            sorted.average()
-        }
-    }
-}
-
-fun isCellularModemActive(context: Context): Boolean {
-    return try {
-        val airplaneOn = Settings.Global.getInt(
-            context.contentResolver,
-            Settings.Global.AIRPLANE_MODE_ON,
-            0
-        ) != 0
-        val mobileDataOn = Settings.Global.getInt(
-            context.contentResolver,
-            "mobile_data",
-            1
-        ) != 0
-        !airplaneOn && mobileDataOn
-    } catch (_: Exception) {
-        true
-    }
-}
-
-fun readBatteryTelemetry(
-    context: Context,
-    cachedIntent: Intent?,
-    filter: TrimmedPowerFilter
-): PowerTelemetry {
+private suspend fun readBatteryTelemetryBurst(context: Context, stickyIntent: Intent?): PowerTelemetry {
     val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-    val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-    val intent = cachedIntent ?: context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    val samples = DoubleArray(5)
+    for (i in samples.indices) {
+        samples[i] = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) / 1000.0
+        if (i < samples.lastIndex) delay(100L)
+    }
+    samples.sort()
+    val trimmedCurrentMa = (samples[1] + samples[2] + samples[3]) / 3.0
+    return buildTelemetry(context, stickyIntent, bm, trimmedCurrentMa)
+}
+
+private fun readBatteryTelemetrySync(context: Context, stickyIntent: Intent?): PowerTelemetry {
+    val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+    val currentMa = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) / 1000.0
+    return buildTelemetry(context, stickyIntent, bm, currentMa)
+}
+
+private fun buildTelemetry(
+    context: Context,
+    stickyIntent: Intent?,
+    bm: BatteryManager,
+    rawCurrentMa: Double
+): PowerTelemetry {
+    val intent = stickyIntent ?: context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
 
     val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
     val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-    val pct = if (level >= 0 && scale > 0) (level * 100.0) / scale else 0.0
+    val pct = if (level >= 0 && scale > 0) (level * 100.0 / scale) else 0.0
 
     val voltageMv = intent?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0) ?: 0
-    val voltageV = voltageMv / 1000.0
+    val voltageVolts = voltageMv / 1000.0
 
     val tempTenthsC = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
-    val tempF = (tempTenthsC / 10.0) * 9.0 / 5.0 + 32.0
-
-    val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-    val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-        status == BatteryManager.BATTERY_STATUS_FULL
+    val tempFahrenheit = (tempTenthsC / 10.0) * 9.0 / 5.0 + 32.0
 
     val plugged = intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+    val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+    val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+        (plugged != 0 && status != BatteryManager.BATTERY_STATUS_DISCHARGING && rawCurrentMa > 0.0)
+    val isWireless = plugged == BatteryManager.BATTERY_PLUGGED_WIRELESS
+
     val sourceLabel = when (plugged) {
-        BatteryManager.BATTERY_PLUGGED_WIRELESS -> "WIRELESS"
         BatteryManager.BATTERY_PLUGGED_AC -> "AC"
         BatteryManager.BATTERY_PLUGGED_USB -> "USB"
+        BatteryManager.BATTERY_PLUGGED_WIRELESS -> "WIRELESS"
         else -> "BATTERY"
     }
 
-    val maxUa = intent?.getIntExtra("max_charging_current", -1) ?: -1
-    val maxUv = intent?.getIntExtra("max_charging_voltage", -1) ?: -1
-    val maxChargerWatts = if (isCharging && maxUa > 0 && maxUv > 0) {
-        (maxUv / 1_000_000.0) * (maxUa / 1_000_000.0)
-    } else {
-        null
+    val maxCurrentUa = intent?.getIntExtra("max_charging_current", -1) ?: -1
+    val maxVoltageUv = intent?.getIntExtra("max_charging_voltage", -1) ?: -1
+    val maxChargerWatts = if (maxCurrentUa > 0 && maxVoltageUv > 0) {
+        (maxCurrentUa / 1_000_000.0) * (maxVoltageUv / 1_000_000.0)
+    } else null
+
+    val currentMa = when {
+        isCharging && rawCurrentMa < 0 -> abs(rawCurrentMa)
+        !isCharging && rawCurrentMa > 0 -> -rawCurrentMa
+        else -> rawCurrentMa
     }
 
-    val minutesUntilFull = if (isCharging && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        val ms = bm.computeChargeTimeRemaining()
-        if (ms > 0L) (ms / 60_000L).coerceAtLeast(1L) else null
-    } else {
-        null
-    }
+    val watts = voltageVolts * (currentMa / 1000.0)
+    val absWatts = abs(watts)
 
-    val rawCurrent = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
-    val magMa = if (abs(rawCurrent) > 10_000) abs(rawCurrent) / 1000.0 else abs(rawCurrent).toDouble()
-    val signedMa = if (isCharging) magMa else -magMa
-    val instantWatts = voltageV * (signedMa / 1000.0)
-
-    val (steadyMa, steadyWatts) = filter.update(signedMa, instantWatts, isCharging)
+    val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
     val isScreenOn = pm.isInteractive
-    val modemOn = isCellularModemActive(context)
+    val isModemActive = SystemLoadTracker.isModemEnabled(context)
 
-    if (!isCharging) {
-        SystemLoadTracker.recordDischarge(context, abs(steadyWatts), isScreenOn, modemOn)
-    }
+    val sysWatts = SystemLoadTracker.updateAndEstimate(
+        context = context,
+        isCharging = isCharging,
+        isScreenOn = isScreenOn,
+        isModemOn = isModemActive,
+        batteryWattsAbs = absWatts
+    )
 
-    val sysDrawW = if (isCharging) {
-        SystemLoadTracker.currentSystemDraw(context, isScreenOn, modemOn)
+    val estimatedCableWatts = if (isCharging && absWatts > 0.05) {
+        val currentAmps = abs(currentMa) / 1000.0
+        val i2rLossWatts = currentAmps * currentAmps * 0.045
+        val efficiency = when {
+            isWireless -> 0.76
+            absWatts >= 12.0 || (maxChargerWatts ?: 0.0) >= 18.0 -> 0.92
+            plugged == BatteryManager.BATTERY_PLUGGED_AC -> 0.89
+            else -> 0.87
+        }
+        (absWatts + sysWatts + i2rLossWatts) / efficiency
     } else {
-        abs(steadyWatts)
+        null
     }
 
-    val estInputWatts = if (isCharging && abs(steadyWatts) > 0.05) {
-        val efficiency = if (sourceLabel == "WIRELESS") 0.78 else 0.91
-        val rawEst = (abs(steadyWatts) + sysDrawW) / efficiency
-        maxChargerWatts?.let { rawEst.coerceAtMost(it * 1.08) } ?: rawEst
+    val etaMinutes = if (isCharging && currentMa > 50.0 && pct < 100.0) {
+        val chargeCounterUah = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
+        val remainingMah = if (chargeCounterUah > 0 && pct > 1.0) {
+            val estimatedFullMah = (chargeCounterUah / 1000.0) / (pct / 100.0)
+            (estimatedFullMah - (chargeCounterUah / 1000.0)).coerceAtLeast(0.0)
+        } else {
+            ((100.0 - pct) / 100.0) * 4500.0
+        }
+        val hours = remainingMah / currentMa
+        (hours * 60.0).roundToInt().coerceIn(1, 600)
     } else {
         null
     }
 
     return PowerTelemetry(
         percentage = pct,
-        voltageVolts = voltageV,
-        currentMa = steadyMa,
-        watts = steadyWatts,
-        estInputWatts = estInputWatts,
-        systemDrawWatts = sysDrawW,
-        modemOn = modemOn,
-        tempFahrenheit = tempF,
+        voltageVolts = voltageVolts,
+        currentMa = currentMa,
+        watts = watts,
+        tempFahrenheit = tempFahrenheit,
         maxChargerWatts = maxChargerWatts,
-        minutesUntilFull = minutesUntilFull,
+        estimatedCableWatts = estimatedCableWatts,
+        estimatedSystemWatts = sysWatts,
+        isModemActive = isModemActive,
         isCharging = isCharging,
-        sourceLabel = sourceLabel
+        isWireless = isWireless,
+        sourceLabel = sourceLabel,
+        etaMinutes = etaMinutes
     )
 }
