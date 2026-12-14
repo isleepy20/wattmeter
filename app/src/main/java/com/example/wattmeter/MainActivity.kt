@@ -215,16 +215,14 @@ object TelemetryRepository {
         )
 
         val estimatedCableWatts = if (isCharging && absWatts > 0.05) {
-            val currentAmps = abs(currentMa) / 1000.0
-            val rIntOhms = (0.045 - ((tempC - 25.0) * 0.0005)).coerceIn(0.032, 0.065)
-            val i2rLossWatts = currentAmps * currentAmps * rIntOhms
-            val efficiency = when {
-                isWireless -> 0.76
-                absWatts >= 12.0 || (maxChargerWatts ?: 0.0) >= 18.0 -> 0.935
-                plugged == BatteryManager.BATTERY_PLUGGED_AC -> 0.89
-                else -> 0.87
+            val chargeEfficiency = when {
+                isWireless -> 0.78
+                absWatts >= 12.0 || (maxChargerWatts ?: 0.0) >= 18.0 -> 0.945
+                plugged == BatteryManager.BATTERY_PLUGGED_AC -> 0.90
+                else -> 0.88
             }
-            (absWatts + sysWatts + i2rLossWatts) / efficiency
+            val sysRailEfficiency = if (isWireless) 0.80 else 0.94
+            (absWatts / chargeEfficiency) + (sysWatts / sysRailEfficiency)
         } else {
             null
         }
@@ -314,7 +312,7 @@ class MainActivity : ComponentActivity() {
 }
 
 object SystemLoadTracker {
-    private const val PREFS_NAME = "wattmeter_sys_load_v4"
+    private const val PREFS_NAME = "wattmeter_sys_load_v5"
     private const val KEY_ON_5G = "on_5g"
     private const val KEY_ON_NO5G = "on_no5g"
     private const val KEY_OFF_5G = "off_5g"
@@ -322,10 +320,10 @@ object SystemLoadTracker {
 
     @Volatile
     private var loaded = false
-    private var baselineOn5g = 2.40
-    private var baselineOnNo5g = 1.65
-    private var baselineOff5g = 0.95
-    private var baselineOffNo5g = 0.55
+    private var baselineOn5g = 1.85
+    private var baselineOnNo5g = 1.35
+    private var baselineOff5g = 0.85
+    private var baselineOffNo5g = 0.50
 
     private var lastScreenOn: Boolean? = null
     private var lastModemOn: Boolean? = null
@@ -339,10 +337,10 @@ object SystemLoadTracker {
         synchronized(this) {
             if (loaded) return
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            baselineOn5g = prefs.getFloat(KEY_ON_5G, 2.40f).toDouble()
-            baselineOnNo5g = prefs.getFloat(KEY_ON_NO5G, 1.65f).toDouble()
-            baselineOff5g = prefs.getFloat(KEY_OFF_5G, 0.95f).toDouble()
-            baselineOffNo5g = prefs.getFloat(KEY_OFF_NO5G, 0.55f).toDouble()
+            baselineOn5g = prefs.getFloat(KEY_ON_5G, 1.85f).toDouble()
+            baselineOnNo5g = prefs.getFloat(KEY_ON_NO5G, 1.35f).toDouble()
+            baselineOff5g = prefs.getFloat(KEY_OFF_5G, 0.85f).toDouble()
+            baselineOffNo5g = prefs.getFloat(KEY_OFF_NO5G, 0.50f).toDouble()
             loaded = true
         }
     }
@@ -387,6 +385,11 @@ object SystemLoadTracker {
         return (deltaBytes * 8.0) / (dtSec * 1_000_000.0)
     }
 
+    private fun blendAsymmetric(current: Double, sample: Double): Double {
+        val alpha = if (sample < current) 0.06 else 0.015
+        return current * (1.0 - alpha) + sample * alpha
+    }
+
     @Synchronized
     fun updateAndEstimate(
         context: Context,
@@ -406,19 +409,19 @@ object SystemLoadTracker {
 
         val netMbps = sampleNetworkMbps()
 
-        if (!isCharging && batteryWattsAbs in 0.15..12.0 && (now - lastStateFlipMs) >= 4000L && netMbps < 2.0) {
-            val alpha = 0.05
+        val maxIdleBound = if (isScreenOn) 4.5 else 1.8
+        if (!isCharging && batteryWattsAbs in 0.15..maxIdleBound && (now - lastStateFlipMs) >= 4000L && netMbps < 0.5) {
             when {
-                isScreenOn && !isLocked && isModemOn -> baselineOn5g = baselineOn5g * (1.0 - alpha) + batteryWattsAbs * alpha
-                isScreenOn && !isLocked && !isModemOn -> baselineOnNo5g = baselineOnNo5g * (1.0 - alpha) + batteryWattsAbs * alpha
-                !isScreenOn && isModemOn -> baselineOff5g = baselineOff5g * (1.0 - alpha) + batteryWattsAbs * alpha
-                !isScreenOn && !isModemOn -> baselineOffNo5g = baselineOffNo5g * (1.0 - alpha) + batteryWattsAbs * alpha
+                isScreenOn && !isLocked && isModemOn -> baselineOn5g = blendAsymmetric(baselineOn5g, batteryWattsAbs)
+                isScreenOn && !isLocked && !isModemOn -> baselineOnNo5g = blendAsymmetric(baselineOnNo5g, batteryWattsAbs)
+                !isScreenOn && isModemOn -> baselineOff5g = blendAsymmetric(baselineOff5g, batteryWattsAbs)
+                !isScreenOn && !isModemOn -> baselineOffNo5g = blendAsymmetric(baselineOffNo5g, batteryWattsAbs)
             }
             if (baselineOff5g < baselineOffNo5g + 0.15) {
                 baselineOff5g = baselineOffNo5g + 0.15
             }
-            if (baselineOn5g < baselineOnNo5g + 0.25) {
-                baselineOn5g = baselineOnNo5g + 0.25
+            if (baselineOn5g < baselineOnNo5g + 0.20) {
+                baselineOn5g = baselineOnNo5g + 0.20
             }
             context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
@@ -439,15 +442,15 @@ object SystemLoadTracker {
 
         val brightnessAdd = if (isScreenOn && !isLocked) {
             val frac = readBrightnessFraction(context)
-            ((frac - 0.35) * 1.65).coerceIn(-0.35, 1.45)
+            ((frac - 0.35) * 1.40).coerceIn(-0.30, 1.25)
         } else {
             0.0
         }
 
         val trafficAdd = when {
-            netMbps >= 20.0 -> if (isModemOn) 1.35 else 0.75
-            netMbps >= 5.0 -> if (isModemOn) 0.80 else 0.45
-            netMbps >= 0.5 -> if (isModemOn) 0.35 else 0.20
+            netMbps >= 20.0 -> if (isModemOn) 1.25 else 0.70
+            netMbps >= 5.0 -> if (isModemOn) 0.75 else 0.40
+            netMbps >= 0.5 -> if (isModemOn) 0.30 else 0.18
             else -> 0.0
         }
 
@@ -455,11 +458,11 @@ object SystemLoadTracker {
             try {
                 val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
                 when (pm.currentThermalStatus) {
-                    PowerManager.THERMAL_STATUS_MODERATE -> 0.25
-                    PowerManager.THERMAL_STATUS_SEVERE -> 0.45
+                    PowerManager.THERMAL_STATUS_MODERATE -> 0.20
+                    PowerManager.THERMAL_STATUS_SEVERE -> 0.40
                     PowerManager.THERMAL_STATUS_CRITICAL,
                     PowerManager.THERMAL_STATUS_EMERGENCY,
-                    PowerManager.THERMAL_STATUS_SHUTDOWN -> 0.70
+                    PowerManager.THERMAL_STATUS_SHUTDOWN -> 0.60
                     else -> 0.0
                 }
             } catch (_: Exception) {
